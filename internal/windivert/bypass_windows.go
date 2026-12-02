@@ -2,6 +2,7 @@ package windivert
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -13,6 +14,8 @@ import (
 
 	"proxy.local/m0/internal/systemdns"
 )
+
+var ErrUpstreamUnavailable = errors.New("local upstream is not ready")
 
 type upstreamEndpoint struct {
 	Address  netip.AddrPort `json:"address"`
@@ -40,7 +43,7 @@ func upstreamExclusions(outbounds map[string]config.Outbound, infrastructureReso
 			return fmt.Errorf("upstream points to this proxy process")
 		}
 		if pid == 0 {
-			return fmt.Errorf("local upstream must be running and its listener owner must be identifiable")
+			return fmt.Errorf("%w: listener owner could not be identified", ErrUpstreamUnavailable)
 		}
 		for _, existing := range endpoints {
 			if existing == endpoint {
@@ -93,7 +96,7 @@ func upstreamExclusions(outbounds map[string]config.Outbound, infrastructureReso
 			break
 		}
 		if foundLocal && !excluded {
-			return nil, fmt.Errorf("outbound %s: local upstream is not listening", name)
+			return nil, fmt.Errorf("outbound %s: %w", name, ErrUpstreamUnavailable)
 		}
 	}
 	servers, err := systemdns.Discover(ctx)

@@ -8,26 +8,7 @@ import (
 
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/selfsocket"
-	"proxy.local/m0/internal/windivert"
 )
-
-type Guard struct {
-	divert *windivert.Capture
-}
-
-func (g *Guard) Close() error {
-	if g == nil || g.divert == nil {
-		return nil
-	}
-	return g.divert.Close()
-}
-
-func (g *Guard) Done() <-chan struct{} {
-	if g == nil || g.divert == nil {
-		return nil
-	}
-	return g.divert.Done()
-}
 
 func Listen(c config.Capture) ([]Listener, error) {
 	if c.Mode == "off" {
@@ -86,11 +67,7 @@ func StartResolved(c config.Capture, _ string, resolver *net.Resolver, upstreams
 	if c.Mode != "windivert" {
 		return nil, errors.New("Windows capture requires capture.mode: windivert")
 	}
-	backend, err := windivert.StartCaptureResolved(c, resolver, upstreams...)
-	if err != nil {
-		return nil, err
-	}
-	return &Guard{divert: backend}, nil
+	return startWindowsGuard(c, resolver, upstreams...)
 }
 
 func Dialer(c config.Capture) net.Dialer {
@@ -114,33 +91,43 @@ func ListenUDP(config.Capture) ([]*PacketListener, error) {
 }
 
 func GuardPackets(guard *Guard, c config.Capture) *PacketListener {
-	if guard == nil || guard.divert == nil || !c.UDP && !c.DNSHijack {
+	if guard == nil || !c.UDP && !c.DNSHijack {
 		return nil
 	}
 	return &PacketListener{
-		Transparent: true, ReadPacket: guard.divert.ReadPacket, CaptureDrops: guard.divert.UDPDrops,
+		Transparent: true, ReadPacket: guard.readPacket, CaptureDrops: guard.udpDrops,
 		closePacket: func() error { return nil },
 		Reply: func(peer, target netip.AddrPort) (Reply, error) {
-			return Reply{Write: func(payload []byte) error { return guard.divert.ReplyPacketFrom(peer, target, payload) }, Close: func() {}}, nil
+			backend, _ := guard.snapshot()
+			if backend == nil {
+				return Reply{}, net.ErrClosed
+			}
+			return Reply{Write: func(payload []byte) error { return backend.ReplyPacketFrom(peer, target, payload) }, Close: func() {}}, nil
 		},
 	}
 }
 
 func BindGuard(listeners []Listener, guard *Guard) {
-	if guard == nil || guard.divert == nil {
+	if guard == nil {
 		return
 	}
 	for i := range listeners {
 		if listeners[i].Transparent {
-			listeners[i].Destination = guard.divert.Destination
-			listeners[i].Source = guard.divert.Source
+			listeners[i].Destination = guard.destination
+			listeners[i].Source = guard.source
 		}
 	}
 }
 
 func GuardStats(guard *Guard) func() any {
-	if guard == nil || guard.divert == nil {
+	if guard == nil {
 		return nil
 	}
-	return func() any { return guard.divert.PacketStats() }
+	return func() any {
+		backend, _ := guard.snapshot()
+		if backend == nil {
+			return nil
+		}
+		return backend.PacketStats()
+	}
 }

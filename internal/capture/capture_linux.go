@@ -12,8 +12,10 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -133,10 +135,11 @@ func Dialer(c config.Capture) net.Dialer {
 }
 
 type Guard struct {
-	input io.WriteCloser
-	done  chan struct{}
-	stop  chan struct{}
-	err   error
+	input  io.WriteCloser
+	done   chan struct{}
+	stop   chan struct{}
+	err    error
+	active atomic.Bool
 }
 
 func Start(c config.Capture, directory string, upstreams ...map[string]config.Outbound) (*Guard, error) {
@@ -188,16 +191,33 @@ func startLinux(c config.Capture, directory string, resolver *net.Resolver, upst
 		return nil, err
 	}
 
-	ready := make(chan error, 1)
-	go func() {
-		reader := bufio.NewReader(out)
-		line, err := reader.ReadString('\n')
-		if err == nil && line != "ready\n" {
-			err = fmt.Errorf("invalid capture guard response")
-		}
-		ready <- err
-	}()
 	g := &Guard{input: in, done: make(chan struct{}), stop: make(chan struct{})}
+	ready := make(chan error, 1)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		reader := bufio.NewScanner(out)
+		first := true
+		for reader.Scan() {
+			switch reader.Text() {
+			case StateActive, StateWaitingUpstream:
+				g.active.Store(reader.Text() == StateActive)
+				if first {
+					ready <- nil
+					first = false
+				}
+			default:
+				if first {
+					ready <- errors.New("invalid capture guard response")
+					first = false
+				}
+			}
+		}
+		g.active.Store(false)
+		if first {
+			ready <- errors.Join(io.EOF, reader.Err())
+		}
+	}()
 	if err := json.NewEncoder(in).Encode(linuxGuardInput{c, endpoints}); err != nil {
 		in.Close()
 		command.Wait()
@@ -214,6 +234,7 @@ func startLinux(c config.Capture, directory string, resolver *net.Resolver, upst
 		return nil, fmt.Errorf("capture guard: %w", err)
 	}
 	go func() {
+		<-readDone
 		g.err = command.Wait()
 		close(g.done)
 	}()
@@ -237,6 +258,16 @@ func startLinux(c config.Capture, directory string, resolver *net.Resolver, upst
 }
 
 func (g *Guard) Done() <-chan struct{} { return g.done }
+
+func (g *Guard) State() string {
+	if g == nil {
+		return StateOff
+	}
+	if g.active.Load() {
+		return StateActive
+	}
+	return StateWaitingUpstream
+}
 func (g *Guard) Close() error {
 	close(g.stop)
 	g.input.Close()
@@ -266,26 +297,77 @@ func RunGuard(directory string) (result error) {
 		return err
 	}
 	defer lock.Close()
+	if _, err := os.Lstat(filepath.Join(directory, journalName)); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			err = errors.New("stale capture journal; run capture-cleanup before starting")
+		}
+		return err
+	}
 
-	groups, err := discoverUpstreamGroups(input.Upstreams)
-	if err != nil {
+	var state *journal
+	var groups []upstreamGroup
+	withdraw := func() error {
+		if state == nil {
+			return nil
+		}
+		if err := tools.cleanup(*state, directory); err != nil {
+			return err
+		}
+		state, groups = nil, nil
+		return nil
+	}
+	defer func() { result = errors.Join(result, withdraw()) }()
+	waiting := false
+	refreshUpstreams := func() error {
+		next, err := discoverUpstreamGroups(input.Upstreams)
+		if errors.Is(err, errUpstreamUnavailable) {
+			if err := withdraw(); err != nil {
+				return err
+			}
+			if !waiting {
+				waiting = true
+				logging.Infof("等待本机上游，透明接管已暂停：%v", err)
+				fmt.Println(StateWaitingUpstream)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if state == nil {
+			prepared, err := tools.prepare(cfg, directory, next)
+			if err != nil {
+				return err
+			}
+			state = &prepared
+			if err := tools.activate(prepared, cfg, next); err != nil {
+				return err
+			}
+			if prepared.priority() != rulePriority {
+				logging.Infof("capture policy rule priority: %s", prepared.priority())
+			}
+			for _, group := range next {
+				logging.Infof("local upstream bypass: %s", group.Path)
+			}
+			if waiting {
+				logging.Infof("本机上游已就绪，透明接管已启用")
+				waiting = false
+			}
+			fmt.Println(StateActive)
+		} else if !slices.Equal(groups, next) {
+			if err := tools.updateUpstreamGroups(state.Table, next); err != nil {
+				return err
+			}
+			for _, group := range next {
+				logging.Infof("local upstream bypass refreshed: %s", group.Path)
+			}
+		}
+		groups = next
+		return nil
+	}
+	if err := refreshUpstreams(); err != nil {
 		return err
 	}
-	for _, group := range groups {
-		logging.Infof("local upstream bypass: %s", group.Path)
-	}
-	state, err := tools.prepare(cfg, directory, groups)
-	if err != nil {
-		return err
-	}
-	if state.priority() != rulePriority {
-		logging.Infof("capture policy rule priority: %s", state.priority())
-	}
-	defer func() { result = errors.Join(result, tools.cleanup(state, directory)) }()
-	if err := tools.activate(state, cfg, groups); err != nil {
-		return err
-	}
-	fmt.Println("ready")
 	heartbeats := make(chan struct{}, 1)
 	go func() {
 		defer close(heartbeats)
@@ -324,18 +406,8 @@ func RunGuard(directory string) (result error) {
 			if len(input.Upstreams) == 0 {
 				continue
 			}
-			next, err := discoverUpstreamGroups(input.Upstreams)
-			if err != nil {
-				return fmt.Errorf("local upstream identity lost; withdrawing capture: %w", err)
-			}
-			if !slices.Equal(groups, next) {
-				if err := tools.updateUpstreamGroups(state.Table, next); err != nil {
-					return err
-				}
-				groups = next
-				for _, group := range groups {
-					logging.Infof("local upstream bypass refreshed: %s", group.Path)
-				}
+			if err := refreshUpstreams(); err != nil {
+				return err
 			}
 		}
 	}

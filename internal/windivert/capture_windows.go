@@ -58,6 +58,8 @@ var divertUDPPool = sync.Pool{
 	},
 }
 
+var udpTokenSequence atomic.Uint64
+
 type Capture struct {
 	lib                *library
 	handle             uintptr
@@ -70,7 +72,6 @@ type Capture struct {
 	reverse            map[netip.AddrPort]*tcpFlow
 	udp                map[netip.AddrPort]*udpFlow
 	tokens             map[uint64]*udpFlow
-	next               uint64
 	packets            chan datagram
 	done               chan struct{}
 	replyDone          chan struct{}
@@ -167,6 +168,19 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 func (g *Capture) Done() <-chan struct{}     { return g.done }
 func (g *Capture) UDPDrops() (uint64, error) { return g.drops.Load(), nil }
 
+func (g *Capture) CheckUpstreams() error {
+	for _, endpoint := range g.upstreamEndpoints {
+		pid := endpointPID(packet{source: endpoint.Address, protocol: endpoint.Protocol})
+		if pid == windows.GetCurrentProcessId() {
+			return fmt.Errorf("upstream %s points to this proxy process", endpoint.Address)
+		}
+		if pid == 0 {
+			return fmt.Errorf("%w: %s", ErrUpstreamUnavailable, endpoint.Address)
+		}
+	}
+	return nil
+}
+
 func (g *Capture) setErr(err error) {
 	if err == nil {
 		return
@@ -185,6 +199,11 @@ func (g *Capture) Close() error {
 		<-g.done
 		<-g.replyDone
 		<-g.reaped
+		for packet := range g.packets {
+			if packet.buf != nil {
+				divertUDPPool.Put(packet.buf)
+			}
+		}
 		for _, packet := range g.fragments.Drain() {
 			if err := g.send(packet.data, &packet.address, false); err != nil {
 				g.setErr(err)
@@ -579,8 +598,7 @@ func (g *Capture) queueUDP(p packet, address [10]uint64) bool {
 			g.drops.Add(1)
 			return true
 		}
-		g.next++
-		flow = &udpFlow{source: p.source, cookie: g.next}
+		flow = &udpFlow{source: p.source, cookie: udpTokenSequence.Add(1)}
 		g.udp[p.source], g.tokens[flow.cookie] = flow, flow
 	}
 	flow.lastTarget = p.target

@@ -65,7 +65,6 @@ launch m0u dns-udp4 echo udp4 198.18.20.2:53
 launch m0u dns-tcp4 echo tcp4 198.18.20.2:53
 launch m0u dns-udp6 echo udp6 '[2001:2:0:20::2]:53'
 launch m0u dns-tcp6 echo tcp6 '[2001:2:0:20::2]:53'
-start_upstream
 start_proxy() {
     nsenter --net=/run/netns/m0g setpriv --reuid=65534 --regid=65534 --clear-groups \
         --inh-caps=+net_admin --ambient-caps=+net_admin env PROXY_CAPTURE_LOCK_DIR="$runtime" \
@@ -73,6 +72,13 @@ start_proxy() {
     proxy_pid=$!
     for _ in {1..50}; do
         if grep -q 'proxyd ready' /run/proxy-upstream.log; then return; fi
+        kill -0 "$proxy_pid"; sleep .1
+    done
+    return 1
+}
+wait_capture() {
+    for _ in {1..80}; do
+        if control status --json | grep -Fq "\"capture_state\":\"$1\""; then return; fi
         kill -0 "$proxy_pid"; sleep .1
     done
     return 1
@@ -90,7 +96,15 @@ check_flows() {
     gateway nft list ruleset | grep -F "${cg#/sys/fs/cgroup/}"
 }
 start_proxy
+wait_capture waiting_upstream
+[[ ! -e $runtime/capture.json ]]
+snapshot >/run/upstream.after
+diff -u /run/upstream.before /run/upstream.after
+gateway "$binary" probe tcp4 198.18.20.2:18080
+start_upstream
+wait_capture active
 check_flows
+echo 'PASS missing upstream leaves service ready and routing intact; late listener enables capture'
 echo 'PASS local SOCKS5 upstream automatic cgroup bypass; other root clients still captured; IPv4/IPv6 TCP/UDP/DNS'
 # Freeze only the guard while replacing the idle listener, to exercise a
 # deterministic identity change rather than the missing-listener recovery path.
@@ -110,20 +124,24 @@ if gateway nft list ruleset | grep -Fq "${oldcg#/sys/fs/cgroup/}"; then exit 1; 
 check_flows 4
 echo 'PASS listener moves to a new cgroup: bypass refreshed atomically and old group removed'
 kill "$upstream_pid"; wait "$upstream_pid" || true
-for _ in {1..80}; do
-    if [[ ! -e $runtime/capture.json ]] && ! kill -0 "$proxy_pid" 2>/dev/null; then break; fi
-    sleep .1
-done
-wait "$proxy_pid" || true
+wait_capture waiting_upstream
 [[ ! -e $runtime/capture.json ]]
 snapshot >/run/upstream.after
 diff -u /run/upstream.before /run/upstream.after
 echo 'PASS upstream disappearance withdraws capture and restores routing'
 start_upstream
-start_proxy
-check_flows
+wait_capture active
+check_flows 6
 control stop
 wait "$proxy_pid"
 snapshot >/run/upstream.after
 diff -u /run/upstream.before /run/upstream.after
 echo 'PASS restarted upstream rediscovered; clean stop restores original rules'
+kill "$upstream_pid"; wait "$upstream_pid" || true
+start_proxy
+wait_capture waiting_upstream
+control stop
+wait "$proxy_pid"
+snapshot >/run/upstream.after
+diff -u /run/upstream.before /run/upstream.after
+echo 'PASS stop while waiting leaves baseline rules and routes intact'

@@ -66,6 +66,7 @@ type state struct {
 	kernelUDPDrops   func() (uint64, error)
 	captureUDPDrops  func() (uint64, error)
 	captureStats     func() any
+	captureGuard     atomic.Pointer[capture.Guard]
 	dns              *dnsengine.Engine
 	store            geodata.Store
 	geo              geodata.Manifest
@@ -232,6 +233,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 		return err
 	}
 	capture.BindGuard(listeners, guard)
+	state.captureGuard.Store(guard)
 	state.captureStats = capture.GuardStats(guard)
 	if packet := capture.GuardPackets(guard, cfg.Capture); packet != nil {
 		packets = append(packets, packet)
@@ -272,7 +274,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	if status != nil {
 		ipcWorkers.Go(func() { state.serveIPC(ctx, status, path, cancel, true) })
 	}
-	logging.Infof("proxyd ready (capture=%s, log=%s)", cfg.Capture.Mode, cfg.Log)
+	logging.Infof("proxyd ready (capture=%s, capture_state=%s, log=%s)", cfg.Capture.Mode, guard.State(), cfg.Log)
 	if ready != nil {
 		ready()
 	}
@@ -605,7 +607,7 @@ func (s *state) handle(ctx context.Context, command, path string) (any, error) {
 		for name, count := range s.connected {
 			connected[name] = count
 		}
-		result := map[string]any{"state": "running", "generation": s.generation, "capture": s.cfg.Capture.Mode, "active_tcp": len(s.active), "connected": connected, "udp": udp}
+		result := map[string]any{"state": "running", "generation": s.generation, "capture": s.cfg.Capture.Mode, "capture_state": s.captureState(s.cfg.Capture.Mode), "active_tcp": len(s.active), "connected": connected, "udp": udp}
 		if s.captureStats != nil {
 			result["capture_stats"] = s.captureStats()
 		}
@@ -716,16 +718,25 @@ func (s *state) Overview() (web.OverviewData, error) {
 	}
 
 	return web.OverviewData{
-		Driver:      driver,
-		Scope:       web.ScopeText(captureCfg.Scope, captureCfg.Mode, captureCfg.IPv4, captureCfg.IPv6),
-		Generation:  generation,
-		ActiveTCP:   len(activeSnap),
-		MaxTCP:      maxTCP,
-		Connected:   connected,
-		ActiveConns: activeConns,
-		UDPStats:    udp,
-		DNSStats:    dnsOverview,
+		Driver:       driver,
+		CaptureState: s.captureState(captureCfg.Mode),
+		Scope:        web.ScopeText(captureCfg.Scope, captureCfg.Mode, captureCfg.IPv4, captureCfg.IPv6),
+		Generation:   generation,
+		ActiveTCP:    len(activeSnap),
+		MaxTCP:       maxTCP,
+		Connected:    connected,
+		ActiveConns:  activeConns,
+		UDPStats:     udp,
+		DNSStats:     dnsOverview,
 	}, nil
+}
+
+func (s *state) captureState(mode string) string {
+	guard := s.captureGuard.Load()
+	if guard == nil && mode != "" && mode != "off" {
+		return capture.StateWaitingUpstream
+	}
+	return guard.State()
 }
 
 func (s *state) Logs(after uint64) logbuffer.Snapshot {

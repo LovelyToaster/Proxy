@@ -3,11 +3,12 @@ package capture
 import (
 	"errors"
 	"maps"
+
 	"proxy.local/m0/internal/config"
 )
 
 func ValidateUpstreamReload(c config.Capture, before, after map[string]config.Outbound) error {
-	if c.Mode != "local" || c.Scope != "global" {
+	if c.Scope != "global" || (c.Mode != "local" && c.Mode != "windivert") {
 		return nil
 	}
 	endpoints := func(values map[string]config.Outbound) map[string]bool {
@@ -20,7 +21,7 @@ func ValidateUpstreamReload(c config.Capture, before, after map[string]config.Ou
 		return result
 	}
 	if !maps.Equal(endpoints(before), endpoints(after)) {
-		return errors.New("Linux local upstream address changes require a restart to refresh automatic bypass")
+		return errors.New("upstream address changes under global capture require a restart to refresh automatic bypass")
 	}
 	return nil
 }

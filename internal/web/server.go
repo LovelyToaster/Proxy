@@ -48,15 +48,16 @@ type DNSOverview struct {
 
 // OverviewData aggregates the dashboard status metrics.
 type OverviewData struct {
-	Driver      string            `json:"driver"`
-	Scope       string            `json:"scope"`
-	Generation  uint64            `json:"generation"`
-	ActiveTCP   int               `json:"active_tcp"`
-	MaxTCP      int               `json:"max_tcp"`
-	Connected   map[string]uint64 `json:"connected"`
-	ActiveConns []ActiveConn      `json:"active_conns"`
-	UDPStats    session.Stats     `json:"udp_stats"`
-	DNSStats    DNSOverview       `json:"dns_stats"`
+	Driver       string            `json:"driver"`
+	CaptureState string            `json:"capture_state"`
+	Scope        string            `json:"scope"`
+	Generation   uint64            `json:"generation"`
+	ActiveTCP    int               `json:"active_tcp"`
+	MaxTCP       int               `json:"max_tcp"`
+	Connected    map[string]uint64 `json:"connected"`
+	ActiveConns  []ActiveConn      `json:"active_conns"`
+	UDPStats     session.Stats     `json:"udp_stats"`
+	DNSStats     DNSOverview       `json:"dns_stats"`
 }
 
 // Provider defines the interface for fetching proxy state and issuing commands.

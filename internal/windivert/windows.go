@@ -93,6 +93,19 @@ func (l *library) closeHandle(handle uintptr) error {
 	return nil
 }
 
+// CheckCaptureDriver verifies that capture handles can be opened without matching traffic.
+func CheckCaptureDriver() error {
+	lib, _, err := load()
+	if err != nil {
+		return err
+	}
+	handle, err := lib.openHandle("false", layerNetwork, flagSniff|flagRecvOnly)
+	if err != nil {
+		return errors.Join(err, lib.dll.Release())
+	}
+	return errors.Join(lib.closeHandle(handle), lib.dll.Release())
+}
+
 func Inspect() (result Status, err error) {
 	result.Backend = "windivert"
 	lib, path, err := load()

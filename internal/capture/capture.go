@@ -16,6 +16,12 @@ type Listener struct {
 
 var ErrInvalidDatagram = errors.New("invalid captured UDP datagram")
 
+const (
+	StateOff             = "off"
+	StateWaitingUpstream = "waiting_upstream"
+	StateActive          = "active"
+)
+
 type Reply struct {
 	Write func([]byte) error
 	Close func()

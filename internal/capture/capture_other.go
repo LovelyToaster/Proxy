@@ -15,6 +15,7 @@ type Guard struct{}
 
 func (*Guard) Close() error          { return nil }
 func (*Guard) Done() <-chan struct{} { return nil }
+func (*Guard) State() string         { return StateOff }
 
 func Listen(c config.Capture) ([]Listener, error) {
 	if c.Mode == "off" {

@@ -122,7 +122,7 @@ func parseSocketGroups(output string, endpoint netip.AddrPort) ([]string, error)
 			}
 		}
 		if group == "" {
-			return nil, errors.New("local upstream listener has no cgroup v2 identity")
+			return nil, fmt.Errorf("%w: listener has no cgroup v2 identity", errUpstreamUnavailable)
 		}
 		if !slices.Contains(groups, group) {
 			groups = append(groups, group)
@@ -141,6 +141,8 @@ func validateUpstreamGroup(path, self string) error {
 	}
 	return nil
 }
+
+var errUpstreamUnavailable = errors.New("local upstream is not ready")
 
 func discoverUpstreamGroups(endpoints []netip.AddrPort) ([]upstreamGroup, error) {
 	if len(endpoints) == 0 {
@@ -207,13 +209,16 @@ func discoverUpstreamGroups(endpoints []netip.AddrPort) ([]upstreamGroup, error)
 			}
 		}
 		if len(paths) != 1 {
-			return nil, fmt.Errorf("local upstream %s must have exactly one identifiable listening cgroup", endpoint)
+			return nil, fmt.Errorf("%w: %s must have exactly one identifiable listening cgroup", errUpstreamUnavailable, endpoint)
 		}
 		path := paths[0]
 		if err := validateUpstreamGroup(path, self); err != nil {
 			return nil, fmt.Errorf("upstream %s: %w", endpoint, err)
 		}
 		info, err := os.Stat(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(path, "/")))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s listener cgroup disappeared: %v", errUpstreamUnavailable, endpoint, err)
+		}
 		if err != nil {
 			return nil, err
 		}

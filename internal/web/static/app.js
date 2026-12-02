@@ -176,7 +176,11 @@ function renderOverview(data, forceRender = false) {
   // 卡片 1: 实际驱动
   const driverElem = document.getElementById('metric-driver');
   const scopeElem = document.getElementById('metric-scope');
-  if (driverElem) driverElem.innerText = data.driver || '关闭';
+  if (driverElem) {
+    driverElem.innerText = data.capture_state === 'waiting_upstream'
+      ? '接管已暂停，等待本机上游'
+      : data.driver || '关闭';
+  }
   if (scopeElem) scopeElem.innerText = `范围：${data.scope || '未启用'}`;
 
   // 卡片 2: TCP 连接
