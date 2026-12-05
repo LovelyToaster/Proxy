@@ -50,7 +50,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 接管链路：
   - 本机出站（OUTPUT）：本地出站流量通过 nftables 打上 `fwmark`，策略路由（路由表 100，默认优先级 11000；若宿主机存在更高优先级的非 `local` 策略路由则自动选取其之前的可用优先级）将流量重定向至回环接口 `lo`。
   - 预路由入站（PREROUTING）：`lo` 上的带标本机出站流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。
-  - 网关模式（`capture.scope: gateway`，示例见 `configs/linux-gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 入口网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
+  - 网关模式（`capture.scope: gateway`，示例见 `configs/linux-gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。入站与出站 TCP 连接默认使用 Linux 内核 Keep-Alive 参数（`2h / 75s / 9`）与 `1h` 空闲超时，避免 Go 默认 15 秒探测唤醒局域网移动设备。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
 - 上游防回环：
   - 本机全局模式以专用非 root 用户 `proxyd` 运行，代理进程自身的 UID 流量直接跳过。
   - 守护进程每 500ms 检查本地 SOCKS5/HTTP 上游所属的 cgroup v2。上游属于独立 systemd 服务或 Docker 容器时，在 OUTPUT 链打标前予以豁免，避免代理与上游之间的转发死锁。
@@ -218,6 +218,14 @@ dns:
 | `version` | `1` | 配置版本号 |
 | `log` | `info` | 日志输出级别：`debug`、`info`、`warn` 或 `error`（不区分大小写） |
 | `network.connect_timeout` | `10s` | 出站 TCP 建连超时时间 |
+| `network.idle_timeout` | `1h` | TCP 连接应用层空闲超时时间（`0s` 表示禁用硬超时，默认 `1h` 兼容移动端推送长连接） |
+| `network.max_connections` | `1024` | 并发活动 TCP 连接上限（范围 `1`~`16384`） |
+| `network.udp_timeout` | `60s` | UDP 会话空闲回收超时时间（最高 `24h`） |
+| `network.max_udp_sessions` | `1024` | 并发活动 UDP 会话上限（范围 `1`~`16384`） |
+| `network.tcp_keepalive.enabled` | `true` | 是否为入站监听与出站拨号启用 TCP Keep-Alive（跨平台统一覆盖 Go 15s 默认值） |
+| `network.tcp_keepalive.idle` | `2h` | 首次发送 Keep-Alive 探测前的空闲时长（Linux 内核默认值 `7200s`，范围 `1s`~`24h`） |
+| `network.tcp_keepalive.interval` | `75s` | 连续探测包发送间隔（Linux 内核默认值 `75s`，范围 `1s`~`24h`） |
+| `network.tcp_keepalive.count` | `9` | 判定断连前的最大未应答探测次数（Linux 内核默认值 `9`，范围 `1`~`100`） |
 | `network.ipv6_fallback` | `true` | 是否为 `direct` TCP 出站启用 IPv6→IPv4 Happy Eyeballs 连接级回退 |
 | `network.ipv6_fallback_delay` | `300ms` | 发起 IPv6 连接后触发同域名 IPv4 竞速拨号的错峰等待时间（开启回退时需大于 `0` 且小于 `connect_timeout`） |
 | `capture.scope` | `off` | 接管范围：`global`（本机全局）、`gateway`（Linux 网关：外部转发+本机出站，Windows 暂不支持）、`application`（仅 Windows）、`lab` 或 `off` |
