@@ -54,7 +54,98 @@ type Service struct {
 	StatusGroup string `yaml:"status_group"`
 }
 
-const DefaultIPv6FallbackDelay = 300 * time.Millisecond
+const (
+	DefaultIdleTimeout          = time.Hour
+	DefaultMaxConnections       = 1024
+	DefaultMaxUDPSessions       = 1024
+	DefaultIPv6FallbackDelay    = 300 * time.Millisecond
+	DefaultTCPKeepAliveIdle     = 2 * time.Hour
+	DefaultTCPKeepAliveInterval = 75 * time.Second
+	DefaultTCPKeepAliveCount    = 9
+)
+
+type TCPKeepAlive struct {
+	Enabled  *bool         `yaml:"enabled"`
+	Idle     time.Duration `yaml:"idle"`
+	Interval time.Duration `yaml:"interval"`
+	Count    int           `yaml:"count"`
+}
+
+func (k TCPKeepAlive) IsEnabled() bool {
+	return k.Enabled == nil || *k.Enabled
+}
+
+func (k TCPKeepAlive) EffectiveIdle() time.Duration {
+	if k.Idle <= 0 {
+		return DefaultTCPKeepAliveIdle
+	}
+	return k.Idle
+}
+
+func (k TCPKeepAlive) EffectiveInterval() time.Duration {
+	if k.Interval <= 0 {
+		return DefaultTCPKeepAliveInterval
+	}
+	return k.Interval
+}
+
+func (k TCPKeepAlive) EffectiveCount() int {
+	if k.Count <= 0 {
+		return DefaultTCPKeepAliveCount
+	}
+	return k.Count
+}
+
+func (k TCPKeepAlive) Equal(other TCPKeepAlive) bool {
+	if k.IsEnabled() != other.IsEnabled() {
+		return false
+	}
+	if !k.IsEnabled() {
+		return true
+	}
+	return k.EffectiveIdle() == other.EffectiveIdle() &&
+		k.EffectiveInterval() == other.EffectiveInterval() &&
+		k.EffectiveCount() == other.EffectiveCount()
+}
+
+func (k TCPKeepAlive) KeepAliveConfig() net.KeepAliveConfig {
+	if !k.IsEnabled() {
+		return net.KeepAliveConfig{Enable: false}
+	}
+	return net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     k.EffectiveIdle(),
+		Interval: k.EffectiveInterval(),
+		Count:    k.EffectiveCount(),
+	}
+}
+
+func (k TCPKeepAlive) ApplyToListenConfig(lc *net.ListenConfig) {
+	if !k.IsEnabled() {
+		lc.KeepAlive = -1
+		lc.KeepAliveConfig = net.KeepAliveConfig{}
+		return
+	}
+	lc.KeepAlive = 0
+	lc.KeepAliveConfig = k.KeepAliveConfig()
+}
+
+func (k TCPKeepAlive) ApplyToDialer(d *net.Dialer) {
+	if !k.IsEnabled() {
+		d.KeepAlive = -1
+		d.KeepAliveConfig = net.KeepAliveConfig{}
+		return
+	}
+	d.KeepAlive = 0
+	d.KeepAliveConfig = k.KeepAliveConfig()
+}
+
+func (k TCPKeepAlive) ApplyToConn(conn *net.TCPConn) error {
+	if !k.IsEnabled() {
+		return conn.SetKeepAlive(false)
+	}
+	return conn.SetKeepAliveConfig(k.KeepAliveConfig())
+}
 
 type Network struct {
 	ConnectTimeout    time.Duration `yaml:"connect_timeout"`
@@ -64,6 +155,7 @@ type Network struct {
 	MaxUDPSessions    int           `yaml:"max_udp_sessions"`
 	IPv6Fallback      *bool         `yaml:"ipv6_fallback"`
 	IPv6FallbackDelay time.Duration `yaml:"ipv6_fallback_delay"`
+	TCPKeepAlive      TCPKeepAlive  `yaml:"tcp_keepalive"`
 }
 
 func (n Network) IsIPv6FallbackEnabled() bool {
@@ -146,7 +238,19 @@ func Load(path string) (Config, error) {
 	cfg := Config{
 		Version: 1,
 		Log:     "info",
-		Network: Network{ConnectTimeout: 10 * time.Second, IdleTimeout: 5 * time.Minute, MaxConnections: 256, UDPTimeout: 60 * time.Second, MaxUDPSessions: 256, IPv6FallbackDelay: DefaultIPv6FallbackDelay},
+		Network: Network{
+			ConnectTimeout:    10 * time.Second,
+			IdleTimeout:       DefaultIdleTimeout,
+			MaxConnections:    DefaultMaxConnections,
+			UDPTimeout:        60 * time.Second,
+			MaxUDPSessions:    DefaultMaxUDPSessions,
+			IPv6FallbackDelay: DefaultIPv6FallbackDelay,
+			TCPKeepAlive: TCPKeepAlive{
+				Idle:     DefaultTCPKeepAliveIdle,
+				Interval: DefaultTCPKeepAliveInterval,
+				Count:    DefaultTCPKeepAliveCount,
+			},
+		},
 		Capture: Capture{Mode: "off", IPv4: true, IPv6: true, Port: 15080},
 		DNS:     DNS{Listen: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:15353"), netip.MustParseAddrPort("[::1]:15353")}, Timeout: 4 * time.Second, Cache: DNSCache{Enabled: true, MaxEntries: 4096, Algorithm: "arc", NegativeTTL: 60 * time.Second, Stale: DNSCacheStale{StaleTTL: 24 * time.Hour, ServeTTL: 5 * time.Second}, Persist: DNSCachePersist{File: "data/dns_cache.dat", SyncInterval: time.Hour}}},
 		Geo:     Geo{GeoIP: DataSource{URL: DefaultGeoIPURL}, GeoSite: DataSource{URL: DefaultGeoSiteURL}},
@@ -290,11 +394,21 @@ func (c *Config) validate() error {
 		return errors.New("invalid service.status_group")
 	}
 	if c.Network.ConnectTimeout <= 0 || c.Network.ConnectTimeout > time.Minute ||
-		c.Network.IdleTimeout <= 0 || c.Network.MaxConnections < 1 || c.Network.MaxConnections > 16384 {
+		c.Network.IdleTimeout < 0 || c.Network.MaxConnections < 1 || c.Network.MaxConnections > 16384 {
 		return errors.New("invalid network timeouts or connection limit")
 	}
-	if c.Network.UDPTimeout <= 0 || c.Network.UDPTimeout > 24*time.Hour || c.Network.MaxUDPSessions < 1 || c.Network.MaxUDPSessions > 1024 {
+	if c.Network.UDPTimeout <= 0 || c.Network.UDPTimeout > 24*time.Hour || c.Network.MaxUDPSessions < 1 || c.Network.MaxUDPSessions > 16384 {
 		return errors.New("invalid UDP timeout or session limit")
+	}
+	if c.Network.TCPKeepAlive.Idle < 0 || c.Network.TCPKeepAlive.Interval < 0 || c.Network.TCPKeepAlive.Count < 0 {
+		return errors.New("invalid network tcp_keepalive: idle, interval and count cannot be negative")
+	}
+	if c.Network.TCPKeepAlive.IsEnabled() {
+		if c.Network.TCPKeepAlive.Idle < time.Second || c.Network.TCPKeepAlive.Idle > 24*time.Hour ||
+			c.Network.TCPKeepAlive.Interval < time.Second || c.Network.TCPKeepAlive.Interval > 24*time.Hour ||
+			c.Network.TCPKeepAlive.Count < 1 || c.Network.TCPKeepAlive.Count > 100 {
+			return errors.New("invalid network tcp_keepalive: idle/interval must be between 1s and 24h, count between 1 and 100")
+		}
 	}
 	if c.Network.IPv6FallbackDelay < 0 {
 		return errors.New("invalid network ipv6_fallback_delay")

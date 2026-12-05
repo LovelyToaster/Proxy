@@ -79,7 +79,7 @@ func Check(path string) error {
 		return err
 	}
 	defer table.Close()
-	engine, err := dnsengine.New(cfg.DNS, net.Dialer{}, cfg.Outbounds)
+	engine, err := dnsengine.New(cfg.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), cfg.Outbounds)
 	if err != nil {
 		return err
 	}
@@ -157,7 +157,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	state.udp = session.NewUDP(state.resolveUDP)
 	defer state.udp.Close()
 	defer func() { state.routes.Close() }()
-	state.dns, err = dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture), effective.Outbounds)
+	state.dns, err = dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), effective.Outbounds)
 	if err != nil {
 		return err
 	}
@@ -232,7 +232,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	}
 	defer dnsServers.Close()
 
-	guard, err := capture.StartResolved(cfg.Capture, directory, state.dns.Dialer(capture.Dialer(cfg.Capture)).Resolver, cfg.Outbounds)
+	guard, err := capture.StartResolved(cfg.Capture, directory, state.dns.Dialer(capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive)).Resolver, cfg.Outbounds)
 	if err != nil {
 		closeListeners(listeners)
 		closePackets(packets)
@@ -319,21 +319,25 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 }
 
 func openListeners(cfg config.Config) ([]capture.Listener, error) {
-	listeners, err := capture.Listen(cfg.Capture)
+	ka := cfg.Network.TCPKeepAlive
+	listeners, err := capture.Listen(cfg.Capture, ka)
 	if err != nil {
 		return nil, err
 	}
+	var lc net.ListenConfig
+	ka.ApplyToListenConfig(&lc)
 	for _, item := range cfg.Listeners {
 		if item.Network != "tcp" {
 			continue
 		}
-		listener, err := net.Listen("tcp", item.Address.String())
+		listener, err := lc.Listen(context.Background(), "tcp", item.Address.String())
 		if err != nil {
 			closeListeners(listeners)
 			return nil, err
 		}
 		listeners = append(listeners, capture.Listener{
 			Listener:    listener,
+			KeepAlive:   ka,
 			Destination: func(*net.TCPConn) (netip.AddrPort, error) { return item.Target, nil },
 		})
 	}
@@ -411,7 +415,7 @@ func (s *state) resolveUDP(target netip.AddrPort) (session.Route, error) {
 		proxy = snap.cfg.Outbounds[name]
 	}
 	logging.Debugf("UDP route %s -> %s", target, name)
-	return session.Route{Name: name, Outbound: proxy, Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture)), Network: snap.cfg.Network}, nil
+	return session.Route{Name: name, Outbound: proxy, Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture, snap.cfg.Network.TCPKeepAlive)), Network: snap.cfg.Network}, nil
 }
 
 func closeListeners(listeners []capture.Listener) {
@@ -435,6 +439,11 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		}
 
 		snap := s.snapshot()
+		if !snap.cfg.Network.TCPKeepAlive.Equal(listener.KeepAlive) {
+			if err := snap.cfg.Network.TCPKeepAlive.ApplyToConn(tcp); err != nil {
+				logging.Warnf("TCP keepalive: %v", err)
+			}
+		}
 		isDNS := listener.Transparent && target.Port() == 53 && s.dns != nil
 		name := "dns"
 		if !isDNS {
@@ -447,7 +456,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		}
 		proxy := snap.cfg.Outbounds[name]
 		network := snap.cfg.Network
-		dialer := s.dns.Dialer(capture.Dialer(snap.cfg.Capture))
+		dialer := s.dns.Dialer(capture.Dialer(snap.cfg.Capture, network.TCPKeepAlive))
 		source := tcp.RemoteAddr().String()
 		if listener.Source != nil {
 			if src, err := listener.Source(tcp); err == nil && src.IsValid() {

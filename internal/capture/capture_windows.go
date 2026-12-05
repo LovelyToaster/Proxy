@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -10,7 +11,7 @@ import (
 	"proxy.local/m0/internal/selfsocket"
 )
 
-func Listen(c config.Capture) ([]Listener, error) {
+func Listen(c config.Capture, keepAlive ...config.TCPKeepAlive) ([]Listener, error) {
 	if c.Mode == "off" {
 		return nil, nil
 	}
@@ -20,6 +21,7 @@ func Listen(c config.Capture) ([]Listener, error) {
 	if err := config.ValidateCapture(c); err != nil {
 		return nil, err
 	}
+	ka := effectiveTCPKeepAlive(keepAlive...)
 	var listeners []Listener
 	for _, family := range []struct {
 		enabled          bool
@@ -37,7 +39,9 @@ func Listen(c config.Capture) ([]Listener, error) {
 				family.address = "::"
 			}
 		}
-		listener, err := net.Listen(family.network, net.JoinHostPort(family.address, fmt.Sprint(c.Port)))
+		var lc net.ListenConfig
+		ka.ApplyToListenConfig(&lc)
+		listener, err := lc.Listen(context.Background(), family.network, net.JoinHostPort(family.address, fmt.Sprint(c.Port)))
 		if err != nil {
 			for _, previous := range listeners {
 				previous.Close()
@@ -46,6 +50,7 @@ func Listen(c config.Capture) ([]Listener, error) {
 		}
 		entry := Listener{
 			Listener:    listener,
+			KeepAlive:   ka,
 			Transparent: true,
 			Destination: func(*net.TCPConn) (netip.AddrPort, error) {
 				return netip.AddrPort{}, errors.New("WinDivert capture guard is not bound")
@@ -70,12 +75,14 @@ func StartResolved(c config.Capture, _ string, resolver *net.Resolver, upstreams
 	return startWindowsGuard(c, resolver, upstreams...)
 }
 
-func Dialer(c config.Capture) net.Dialer {
+func Dialer(c config.Capture, keepAlive ...config.TCPKeepAlive) net.Dialer {
+	var dialer net.Dialer
 	if c.Mode == "windivert" && c.Scope == "global" {
 		// Resolve upstream hostnames in this process, outside Windows DNS service forwarding.
-		return selfsocket.Dialer(net.Dialer{Resolver: &net.Resolver{PreferGo: true}})
+		dialer = selfsocket.Dialer(net.Dialer{Resolver: &net.Resolver{PreferGo: true}})
 	}
-	return net.Dialer{}
+	effectiveTCPKeepAlive(keepAlive...).ApplyToDialer(&dialer)
+	return dialer
 }
 
 func RunGuard(string) error {

@@ -95,6 +95,54 @@ func TestRelayIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestRelayIdleTimeoutDisabled(t *testing.T) {
+	c1, s1 := tcpLoopbackPair(t)
+	c2, s2 := tcpLoopbackPair(t)
+	defer c1.Close()
+	defer s2.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Relay(s1, c2, 0)
+	}()
+
+	time.Sleep(120 * time.Millisecond)
+
+	msg := []byte("keepalive-after-idle")
+	reply := []byte("ack-after-idle")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if _, err := c1.Write(msg); err != nil {
+			t.Error(err)
+			return
+		}
+		_ = c1.CloseWrite()
+		got, err := io.ReadAll(c1)
+		if err != nil || !bytes.Equal(got, reply) {
+			t.Errorf("client read got=%q err=%v", got, err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		got, err := io.ReadAll(s2)
+		if err != nil || !bytes.Equal(got, msg) {
+			t.Errorf("server read got=%q err=%v", got, err)
+			return
+		}
+		if _, err := s2.Write(reply); err != nil {
+			t.Error(err)
+			return
+		}
+		_ = s2.CloseWrite()
+	}()
+	wg.Wait()
+	if err := <-done; err != nil {
+		t.Fatalf("Relay with idle=0: %v", err)
+	}
+}
+
 func BenchmarkRelay(b *testing.B) {
 	const chunk = 64 * 1024
 	payload := bytes.Repeat([]byte("a"), chunk)

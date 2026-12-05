@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -255,6 +256,96 @@ func TestIPv6FallbackConfig(t *testing.T) {
 		"network:\n  ipv6_fallback_delay: 0s\n",
 		"network:\n  connect_timeout: 5s\n  ipv6_fallback_delay: 5s\n",
 		"network:\n  connect_timeout: 5s\n  ipv6_fallback_delay: 6s\n",
+	} {
+		if _, _, err := loadText(t, invalid+minimalDNS); err == nil {
+			t.Fatalf("expected validation error for %q", invalid)
+		}
+	}
+}
+
+func TestNetworkDefaultsAndTCPKeepAliveConfig(t *testing.T) {
+	cfg, _, err := loadText(t, minimalDNS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ka := cfg.Network.TCPKeepAlive
+	if cfg.Network.IdleTimeout != time.Hour || cfg.Network.MaxConnections != 1024 || cfg.Network.MaxUDPSessions != 1024 {
+		t.Fatalf("unexpected network defaults: %+v", cfg.Network)
+	}
+	if !ka.IsEnabled() || ka.Idle != 2*time.Hour || ka.Interval != 75*time.Second || ka.Count != 9 {
+		t.Fatalf("unexpected tcp_keepalive defaults: %+v", ka)
+	}
+
+	var lc net.ListenConfig
+	var d net.Dialer
+	ka.ApplyToListenConfig(&lc)
+	ka.ApplyToDialer(&d)
+	if lc.KeepAlive != 0 || !lc.KeepAliveConfig.Enable || lc.KeepAliveConfig.Idle != 2*time.Hour || lc.KeepAliveConfig.Interval != 75*time.Second || lc.KeepAliveConfig.Count != 9 {
+		t.Fatalf("unexpected ListenConfig keepalive: KeepAlive=%v Config=%+v", lc.KeepAlive, lc.KeepAliveConfig)
+	}
+	if d.KeepAlive != 0 || !d.KeepAliveConfig.Enable || d.KeepAliveConfig.Idle != 2*time.Hour || d.KeepAliveConfig.Interval != 75*time.Second || d.KeepAliveConfig.Count != 9 {
+		t.Fatalf("unexpected Dialer keepalive: KeepAlive=%v Config=%+v", d.KeepAlive, d.KeepAliveConfig)
+	}
+
+	zeroIdleAndCustom := "network:\n  idle_timeout: 0s\n  max_udp_sessions: 4096\n  tcp_keepalive:\n    idle: 10m\n    interval: 30s\n    count: 5\n" + minimalDNS
+	cfg, _, err = loadText(t, zeroIdleAndCustom)
+	if err != nil {
+		t.Fatalf("valid custom network config failed: %v", err)
+	}
+	if cfg.Network.IdleTimeout != 0 || cfg.Network.MaxUDPSessions != 4096 {
+		t.Fatalf("unexpected overrides: %+v", cfg.Network)
+	}
+	ka = cfg.Network.TCPKeepAlive
+	if !ka.IsEnabled() || ka.Idle != 10*time.Minute || ka.Interval != 30*time.Second || ka.Count != 5 {
+		t.Fatalf("unexpected tcp_keepalive overrides: %+v", ka)
+	}
+	ka.ApplyToListenConfig(&lc)
+	ka.ApplyToDialer(&d)
+	if lc.KeepAliveConfig.Idle != 10*time.Minute || lc.KeepAliveConfig.Interval != 30*time.Second || lc.KeepAliveConfig.Count != 5 {
+		t.Fatalf("unexpected custom ListenConfig keepalive: %+v", lc.KeepAliveConfig)
+	}
+	if d.KeepAliveConfig.Idle != 10*time.Minute || d.KeepAliveConfig.Interval != 30*time.Second || d.KeepAliveConfig.Count != 5 {
+		t.Fatalf("unexpected custom Dialer keepalive: %+v", d.KeepAliveConfig)
+	}
+
+	for _, disabledYAML := range []string{
+		"network:\n  tcp_keepalive:\n    enabled: false\n",
+		"network:\n  tcp_keepalive:\n    enabled: false\n    idle: 0s\n    interval: 0s\n    count: 0\n",
+	} {
+		cfg, _, err = loadText(t, disabledYAML+minimalDNS)
+		if err != nil {
+			t.Fatalf("disabled tcp_keepalive failed (%q): %v", disabledYAML, err)
+		}
+		if cfg.Network.TCPKeepAlive.IsEnabled() {
+			t.Fatalf("expected tcp_keepalive disabled for %q", disabledYAML)
+		}
+		cfg.Network.TCPKeepAlive.ApplyToListenConfig(&lc)
+		cfg.Network.TCPKeepAlive.ApplyToDialer(&d)
+		if lc.KeepAlive != -1 || lc.KeepAliveConfig.Enable {
+			t.Fatalf("expected disabled ListenConfig keepalive, got KeepAlive=%v Config=%+v", lc.KeepAlive, lc.KeepAliveConfig)
+		}
+		if d.KeepAlive != -1 || d.KeepAliveConfig.Enable {
+			t.Fatalf("expected disabled Dialer keepalive, got KeepAlive=%v Config=%+v", d.KeepAlive, d.KeepAliveConfig)
+		}
+	}
+
+	if !(TCPKeepAlive{}).Equal(cfg.Network.TCPKeepAlive) == false {
+		t.Fatal("default enabled and disabled TCPKeepAlive should not be equal")
+	}
+	if !(TCPKeepAlive{}).Equal(TCPKeepAlive{Idle: 2 * time.Hour, Interval: 75 * time.Second, Count: 9}) {
+		t.Fatal("zero TCPKeepAlive should equal explicit Linux defaults")
+	}
+
+	for _, invalid := range []string{
+		"network:\n  idle_timeout: -1s\n",
+		"network:\n  max_udp_sessions: 16385\n",
+		"network:\n  tcp_keepalive:\n    idle: 0s\n",
+		"network:\n  tcp_keepalive:\n    idle: 500ms\n",
+		"network:\n  tcp_keepalive:\n    idle: 48h\n",
+		"network:\n  tcp_keepalive:\n    interval: 0s\n",
+		"network:\n  tcp_keepalive:\n    count: 0\n",
+		"network:\n  tcp_keepalive:\n    count: 101\n",
+		"network:\n  tcp_keepalive:\n    enabled: false\n    idle: -1s\n",
 	} {
 		if _, _, err := loadText(t, invalid+minimalDNS); err == nil {
 			t.Fatalf("expected validation error for %q", invalid)

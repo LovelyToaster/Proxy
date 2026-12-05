@@ -52,7 +52,7 @@ func (s *state) prepare(cfg config.Config, manifest geodata.Manifest) (*routing.
 	if err != nil {
 		return nil, nil, err
 	}
-	dns, err := dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture), effective.Outbounds)
+	dns, err := dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), effective.Outbounds)
 	if err != nil {
 		routes.Close()
 		return nil, nil, err
@@ -104,7 +104,7 @@ func (s *state) updateGeo(ctx context.Context) (geoStatus, error) {
 	next := before
 	defer func() { s.store.Prune(s.geo) }()
 	var err error
-	next, err = s.store.Stage(ctx, cfg.Geo, before, s.dns.Dialer(capture.Dialer(cfg.Capture)))
+	next, err = s.store.Stage(ctx, cfg.Geo, before, s.dns.Dialer(capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive)))
 	if err != nil {
 		return geoStatus{}, err
 	}

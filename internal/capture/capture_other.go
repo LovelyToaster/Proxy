@@ -17,7 +17,7 @@ func (*Guard) Close() error          { return nil }
 func (*Guard) Done() <-chan struct{} { return nil }
 func (*Guard) State() string         { return StateOff }
 
-func Listen(c config.Capture) ([]Listener, error) {
+func Listen(c config.Capture, _ ...config.TCPKeepAlive) ([]Listener, error) {
 	if c.Mode == "off" {
 		return nil, nil
 	}
@@ -29,9 +29,13 @@ func Start(c config.Capture, _ string, _ ...map[string]config.Outbound) (*Guard,
 	}
 	return nil, unsupported
 }
-func Dialer(config.Capture) net.Dialer { return net.Dialer{} }
-func RunGuard(string) error            { return unsupported }
-func Cleanup(string) error             { return unsupported }
+func Dialer(_ config.Capture, keepAlive ...config.TCPKeepAlive) net.Dialer {
+	var dialer net.Dialer
+	effectiveTCPKeepAlive(keepAlive...).ApplyToDialer(&dialer)
+	return dialer
+}
+func RunGuard(string) error { return unsupported }
+func Cleanup(string) error  { return unsupported }
 
 func ListenUDP(c config.Capture) ([]*PacketListener, error) {
 	if c.Mode == "off" || !c.UDP {

@@ -66,7 +66,7 @@ func capturesLocal(c config.Capture) bool {
 	return c.Mode == "local" || isHostGateway(c)
 }
 
-func Listen(c config.Capture) ([]Listener, error) {
+func Listen(c config.Capture, keepAlive ...config.TCPKeepAlive) ([]Listener, error) {
 	if c.Mode == "windivert" {
 		return nil, errors.New("WinDivert capture requires Windows")
 	}
@@ -83,6 +83,7 @@ func Listen(c config.Capture) ([]Listener, error) {
 		return nil, err
 	}
 
+	ka := effectiveTCPKeepAlive(keepAlive...)
 	var result []Listener
 	for _, family := range []struct {
 		enabled bool
@@ -95,6 +96,7 @@ func Listen(c config.Capture) ([]Listener, error) {
 			continue
 		}
 		lc := net.ListenConfig{Control: linuxsocket.TransparentControl(false, bypassMark)}
+		ka.ApplyToListenConfig(&lc)
 		listener, err := lc.Listen(context.Background(), family.network, netip.AddrPortFrom(family.addr, c.Port).String())
 		if err != nil {
 			for _, previous := range result {
@@ -102,7 +104,7 @@ func Listen(c config.Capture) ([]Listener, error) {
 			}
 			return nil, err
 		}
-		result = append(result, Listener{Listener: listener, Transparent: true, Destination: func(conn *net.TCPConn) (netip.AddrPort, error) {
+		result = append(result, Listener{Listener: listener, KeepAlive: ka, Transparent: true, Destination: func(conn *net.TCPConn) (netip.AddrPort, error) {
 			target := conn.LocalAddr().(*net.TCPAddr).AddrPort()
 			if !scopeAllows(c, target, "tcp") {
 				return netip.AddrPort{}, errors.New("TCP connection is outside capture scope")
@@ -139,11 +141,13 @@ func scopeAllows(c config.Capture, target netip.AddrPort, network string) bool {
 	return false
 }
 
-func Dialer(c config.Capture) net.Dialer {
-	if c.Mode == "" || c.Mode == "off" {
-		return net.Dialer{}
+func Dialer(c config.Capture, keepAlive ...config.TCPKeepAlive) net.Dialer {
+	var dialer net.Dialer
+	if c.Mode != "" && c.Mode != "off" {
+		dialer = linuxsocket.MarkedDialer(bypassMark)
 	}
-	return linuxsocket.MarkedDialer(bypassMark)
+	effectiveTCPKeepAlive(keepAlive...).ApplyToDialer(&dialer)
+	return dialer
 }
 
 type Guard struct {

@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+
+	"proxy.local/m0/internal/config"
 )
 
 type Listener struct {
@@ -11,7 +13,15 @@ type Listener struct {
 	Destination   func(*net.TCPConn) (netip.AddrPort, error)
 	Source        func(*net.TCPConn) (netip.AddrPort, error)
 	PrepareDialer func(*net.TCPConn, net.Dialer) (net.Dialer, error)
+	KeepAlive     config.TCPKeepAlive
 	Transparent   bool
+}
+
+func effectiveTCPKeepAlive(opts ...config.TCPKeepAlive) config.TCPKeepAlive {
+	if len(opts) > 0 {
+		return opts[0]
+	}
+	return config.TCPKeepAlive{}
 }
 
 var ErrInvalidDatagram = errors.New("invalid captured UDP datagram")
