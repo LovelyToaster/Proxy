@@ -25,6 +25,17 @@ const (
 	maxArchiveBytes  = 128 << 20 // 128 MiB
 )
 
+var githubBaseURL = "https://github.com"
+
+type httpStatusError struct {
+	StatusCode int
+	Host       string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d from %s", e.StatusCode, e.Host)
+}
+
 type Options struct {
 	Repo           string
 	BaseURL        string
@@ -154,9 +165,32 @@ func (c *Client) Check(ctx context.Context, opts Options) (*CheckResult, error) 
 		return nil, errors.New("release does not contain checksums.txt")
 	}
 
+	usedLatest := opts.BaseURL == "" && opts.TargetVersion == "" && !includePrerelease(opts)
 	checksumsData, err := c.fetchBytes(ctx, checksumsURL, maxManifestBytes)
 	if err != nil {
-		return nil, fmt.Errorf("fetch checksums.txt: %w", err)
+		var statusErr *httpStatusError
+		if usedLatest && errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusNotFound {
+			tag, atomErr := c.latestTagFromAtom(ctx, opts.Repo)
+			if IsDevVersion(opts.CurrentVersion) && atomErr == nil && tag != "" {
+				if opts.Progress != nil {
+					fmt.Fprintf(opts.Progress, "No stable release found; falling back to latest prerelease %s.\n", tag)
+				}
+				base := githubBaseURL + "/" + opts.Repo + "/releases/download/" + url.PathEscape(tag)
+				assetURLs["_base"] = base
+				assetURLs["release-manifest.json"] = base + "/release-manifest.json"
+				assetURLs["checksums.txt"] = base + "/checksums.txt"
+				manifestURL = assetURLs["release-manifest.json"]
+				checksumsURL = assetURLs["checksums.txt"]
+				checksumsData, err = c.fetchBytes(ctx, checksumsURL, maxManifestBytes)
+			} else if atomErr == nil && tag != "" {
+				return nil, fmt.Errorf("no stable release found for %s (latest prerelease is %s; run with --prerelease or set update.channel: prerelease)", opts.Repo, tag)
+			} else {
+				return nil, fmt.Errorf("no stable release found for %s: %w", opts.Repo, err)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("fetch checksums.txt: %w", err)
+		}
 	}
 	checksums, err := ParseChecksums(strings.NewReader(string(checksumsData)))
 	if err != nil {
@@ -256,6 +290,15 @@ func DriverNeedsUpdate(installDir string, manifestFiles map[string]string) bool 
 	return false
 }
 
+func (c *Client) latestTagFromAtom(ctx context.Context, repo string) (string, error) {
+	atomURL := githubBaseURL + "/" + repo + "/releases.atom"
+	data, err := c.fetchBytes(ctx, atomURL, maxManifestBytes)
+	if err != nil {
+		return "", fmt.Errorf("query GitHub releases feed: %w", err)
+	}
+	return parseLatestTagFromAtom(data)
+}
+
 func (c *Client) resolveAssetURLs(ctx context.Context, opts Options) (map[string]string, error) {
 	if opts.BaseURL != "" {
 		base := strings.TrimRight(opts.BaseURL, "/")
@@ -274,20 +317,15 @@ func (c *Client) resolveAssetURLs(ctx context.Context, opts Options) (map[string
 	var base string
 	switch {
 	case opts.TargetVersion != "":
-		base = "https://github.com/" + opts.Repo + "/releases/download/" + url.PathEscape(opts.TargetVersion)
+		base = githubBaseURL + "/" + opts.Repo + "/releases/download/" + url.PathEscape(opts.TargetVersion)
 	case includePrerelease(opts):
-		atomURL := "https://github.com/" + opts.Repo + "/releases.atom"
-		data, err := c.fetchBytes(ctx, atomURL, maxManifestBytes)
-		if err != nil {
-			return nil, fmt.Errorf("query GitHub releases feed: %w", err)
-		}
-		tag, err := parseLatestTagFromAtom(data)
+		tag, err := c.latestTagFromAtom(ctx, opts.Repo)
 		if err != nil {
 			return nil, err
 		}
-		base = "https://github.com/" + opts.Repo + "/releases/download/" + url.PathEscape(tag)
+		base = githubBaseURL + "/" + opts.Repo + "/releases/download/" + url.PathEscape(tag)
 	default:
-		base = "https://github.com/" + opts.Repo + "/releases/latest/download"
+		base = githubBaseURL + "/" + opts.Repo + "/releases/latest/download"
 	}
 
 	return map[string]string{
@@ -314,7 +352,7 @@ func (c *Client) fetchBytes(ctx context.Context, rawURL string, limit int64) ([]
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, parsed.Host)
+		return nil, &httpStatusError{StatusCode: resp.StatusCode, Host: parsed.Host}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
