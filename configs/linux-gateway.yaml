@@ -1,0 +1,74 @@
+# Linux 网关 / 旁路由模式示例配置
+# 说明：
+# 1. capture.scope: gateway 会同时接管：
+#    - 从局域网入口网卡转发进来的外部设备流量（PREROUTING TPROXY）
+#    - 宿主机本机自身发起的出站流量（OUTPUT -> lo -> TPROXY）
+# 2. interfaces 留空时默认接管所有非 lo 入口网卡（适合单网口旁路由）；
+#    多网口路由器可按需显式指定，例如：interfaces: [br-lan] 或 [eth0, eth1]
+# 3. 本机直连旁路/内网转发需确保宿主机已开启内核 IP 转发：
+#    sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+# 4. 本机 mihomo 若通过 systemd 或 Docker 运行，Proxy 会自动通过 cgroup v2 豁免其出站防回环。
+# 5. 移动设备长连接保活优化（默认已内置，无需额外配置）：
+#    - 默认对入站与出站 TCP 连接下发 Linux 内核 Keep-Alive 参数（idle: 2h / interval: 75s / count: 9），
+#      覆盖 Go 标准库 15s 默认探测，避免高频唤醒局域网待机中的 iPhone/Android 设备。
+#    - 默认 network.idle_timeout 为 1h（支持设为 0s 禁用），默认 max_connections / max_udp_sessions 为 1024。
+#    - 如需自定义，可在下方补充 network: { idle_timeout: 1h, tcp_keepalive: { enabled: true, idle: 2h, interval: 75s, count: 9 } }。
+
+version: 1
+log: info
+
+capture:
+  scope: gateway
+  # interfaces: [eth0]
+  ipv4: true
+  ipv6: true
+  port: 15080
+  udp: true
+
+outbounds:
+  direct:
+    type: direct
+  mihomo:
+    type: socks5
+    address: 127.0.0.1:7890
+    udp: true
+
+routing:
+  rules:
+    - cidr: 127.0.0.0/8
+      outbound: direct
+    - cidr: 10.0.0.0/8
+      outbound: direct
+    - cidr: 172.16.0.0/12
+      outbound: direct
+    - cidr: 192.168.0.0/16
+      outbound: direct
+    - cidr: ::1/128
+      outbound: direct
+    - cidr: fe80::/10
+      outbound: direct
+    - cidr: fc00::/7
+      outbound: direct
+    - outbound: mihomo
+
+dns:
+  enabled: true
+  hijack: true
+  listen:
+    - "127.0.0.1:15353"
+    - "[::1]:15353"
+  upstreams:
+    mainland:
+      type: system
+    remote-doh:
+      type: doh
+      address: https://1.1.1.1/dns-query
+      outbound: mihomo
+  rules:
+    - domain_suffix: aliyun.com
+      upstream: mainland
+    - upstream: remote-doh
+
+web:
+  enabled: true
+  listen: "127.0.0.1:9100"

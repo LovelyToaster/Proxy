@@ -48,13 +48,16 @@ snapshot >/run/global.before
 launch m0g inbound-tcp4 echo tcp4 0.0.0.0:18081
 launch m0g inbound-tcp6 echo tcp6 '[::]:18081'
 for mode in local gateway; do
+    scope=global
+    if [[ $mode == gateway ]]; then
+        scope=gateway
+    fi
     cat >"$config" <<EOF
 version: 1
 network:
   udp_timeout: 1s
 capture:
-  mode: $mode
-  scope: global
+  scope: $scope
   ipv4: true
   ipv6: true
   port: 15080
@@ -66,9 +69,6 @@ routing:
   rules:
     - outbound: captured
 EOF
-    if [[ $mode == gateway ]]; then
-        sed -i '/scope: global/a\  interfaces: [gc]' "$config"
-    fi
     control config check
     [[ $(ip netns exec m0g readlink /proc/self/ns/net) == "$gateway_ns" ]]
     ip netns exec m0g setpriv --reuid=65534 --regid=65534 --clear-groups \
@@ -83,19 +83,37 @@ EOF
     done
     # Both scopes must capture actual traffic, not merely allow DIRECT bypass.
     probe_all
-    # Local servers must still reply directly while OUTPUT capture is active.
-    ip netns exec m0u "$binary" probe tcp4 198.18.20.1:18081
-    ip netns exec m0u "$binary" probe tcp6 '[2001:2:0:20::1]:18081'
+    if [[ $mode == gateway ]]; then
+        # Gateway scope must capture both external (m0c) and host-originated (m0g) traffic.
+        before_ext=$(control status --json | grep -o '"connected":{[^}]*}')
+        ip netns exec m0c "$binary" probe tcp4 198.18.20.2:18080
+        after_ext=$(control status --json | grep -o '"connected":{[^}]*}')
+        [[ $after_ext != "$before_ext" ]]
+        ip netns exec m0g "$binary" probe tcp4 198.18.20.2:18080
+        after_self=$(control status --json | grep -o '"connected":{[^}]*}')
+        [[ $after_self != "$after_ext" ]]
+    fi
+    # Local servers must still reply directly while OUTPUT/PREROUTING capture is active.
     connected_before=$(control status --json | grep -o '"connected":{[^}]*}')
     [[ $connected_before == *'"captured":'* ]]
-    gateway nft list ruleset | grep -q 'fc00::/7'
-    gateway nft list ruleset | grep -q '192.168.0.0/16'
+    ip netns exec m0u "$binary" probe tcp4 198.18.20.1:18081
+    ip netns exec m0u "$binary" probe tcp6 '[2001:2:0:20::1]:18081'
+    [[ $(control status --json | grep -o '"connected":{[^}]*}') == "$connected_before" ]]
+    ruleset=$(gateway nft list ruleset)
+    grep -q 'fc00::/7' <<<"$ruleset"
+    grep -q '192.168.0.0/16' <<<"$ruleset"
+    if [[ $mode == gateway ]]; then
+        grep -q 'fib daddr type local return' <<<"$ruleset"
+    fi
     bypass_ns=$mode
     if [[ $bypass_ns == local ]]; then bypass_ns=m0g; else bypass_ns=m0c; fi
     ip netns exec "$bypass_ns" "$binary" probe tcp6 '[fd00:20::2]:18080'
+    if [[ $mode == gateway ]]; then
+        ip netns exec m0g "$binary" probe tcp6 '[fd00:20::2]:18080'
+    fi
     [[ $(control status --json | grep -o '"connected":{[^}]*}') == "$connected_before" ]]
-    gateway nft list ruleset | grep -q tproxy
-    if gateway nft list ruleset | grep -q redirect; then exit 1; fi
+    grep -q tproxy <<<"$ruleset"
+    if grep -q redirect <<<"$ruleset"; then exit 1; fi
     # No namespace was configured: cleanup must use the resolved exact identity.
     grep -Fq "$gateway_ns" "$runtime/capture.json"
     if [[ $mode == local ]]; then

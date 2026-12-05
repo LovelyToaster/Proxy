@@ -35,10 +35,10 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 ## 特性
 
-- 流量接管：支持 TCP 与 UDP 双栈捕获（可指定 CIDR 和端口范围），支持 53 端口 DNS 劫持。提供全局模式（`scope: global`）、网关模式（`scope: gateway`）与 Windows 单应用模式（`scope: application`），全局模式下 Windows 与 Linux 统一旁路内网/保留地址（含 IPv6 ULA）并豁免非目标 53 端口流量。
+- 流量接管：支持 TCP 与 UDP 双栈捕获（可指定 CIDR 和端口范围），支持 53 端口 DNS 劫持。提供全局模式（`scope: global`，仅接管本机）、Linux 网关模式（`scope: gateway`，同时接管外部转发与本机出站流量）与 Windows 单应用模式（`scope: application`）；全局与网关模式下统一旁路内网/保留地址（含 IPv6 ULA）并豁免非目标 53 端口流量。
 - 本地上游防回环：Linux 通过 cgroup v2 与 `ss --cgroup` 识别本地 SOCKS5/HTTP 上游服务或 Docker 容器并豁免其出站；Windows 根据监听端点 PID 过滤放行，支持 `exclude_applications` 进程路径白名单。
-- 全局接管使用本机上游时，Proxy 服务可以先于上游启动。上游监听尚不可识别时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并持续检查，流量按系统原有路径传输，可能直出。上游可识别后自动启用接管。运行中上游监听消失时，同样会撤销接管并等待恢复。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
-- 全局接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
+- 全局或网关接管使用本机上游时，Proxy 服务可以先于上游启动。上游监听尚不可识别时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并持续检查，流量按系统原有路径传输，可能直出。上游可识别后自动启用接管。运行中上游监听消失时，同样会撤销接管并等待恢复。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
+- 全局或网关接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
 - DNS 引擎：支持 `udp`、`tcp`、`doh`、`doh3`、`dot`、`doq` 与 `system` 上游。支持 `domain`、`domain_suffix` 与 `geosite` 规则分流。包含配置期与运行期依赖循环检测；内置 ARC/LRU 缓存、Serve-Stale 过期可用、冷未命中 SingleFlight 并发合并、`negative_ttl` 负缓存兜底、`system` 上游签名隔离缓存及本地持久化。
 - 出站与路由：出站支持 `direct`、`socks5`（含 UDP ASSOCIATE）与 `http`。路由规则支持按 `cidr`、`geoip`、`port` 与 `network` 匹配；`direct` 直连 TCP 默认启用连接级 IPv6→IPv4 Happy Eyeballs 错峰竞速回退（结合内置 DNS 关联与按需 `A` 记录补查，并发起路由一致性校验），`direct` 直连 UDP 按客户端源端点复用未连接套接字实现 Full-Cone NAT（保留一致的外部端口映射并接收任意对端打洞回包）。
 - 运维与状态：支持配置热重载（`proxy reload`），进程退出时自动清理路由与防火墙规则，支持分级日志（`debug` / `info` / `warn` / `error`）、内置内存日志缓冲区（`proxy logs -f`）与可选 Web 控制台（`web.enabled`，支持临时切换运行级别）。
@@ -49,7 +49,8 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 接管链路：
   - 本机出站（OUTPUT）：本地出站流量通过 nftables 打上 `fwmark`，策略路由（路由表 100，默认优先级 11000；若宿主机存在更高优先级的非 `local` 策略路由则自动选取其之前的可用优先级）将流量重定向至回环接口 `lo`。
-  - 预路由入站（PREROUTING）：`lo` 或指定入口网卡（网关模式）上的带标流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。
+  - 预路由入站（PREROUTING）：`lo` 上的带标本机出站流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。
+  - 网关模式（`capture.scope: gateway`，示例见 `configs/linux-gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 入口网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
 - 上游防回环：
   - 本机全局模式以专用非 root 用户 `proxyd` 运行，代理进程自身的 UID 流量直接跳过。
   - 守护进程每 500ms 检查本地 SOCKS5/HTTP 上游所属的 cgroup v2。上游属于独立 systemd 服务或 Docker 容器时，在 OUTPUT 链打标前予以豁免，避免代理与上游之间的转发死锁。
@@ -219,7 +220,8 @@ dns:
 | `network.connect_timeout` | `10s` | 出站 TCP 建连超时时间 |
 | `network.ipv6_fallback` | `true` | 是否为 `direct` TCP 出站启用 IPv6→IPv4 Happy Eyeballs 连接级回退 |
 | `network.ipv6_fallback_delay` | `300ms` | 发起 IPv6 连接后触发同域名 IPv4 竞速拨号的错峰等待时间（开启回退时需大于 `0` 且小于 `connect_timeout`） |
-| `capture.scope` | `off` | 接管范围：`global`、`application`、`gateway` 或 `off` |
+| `capture.scope` | `off` | 接管范围：`global`（本机全局）、`gateway`（Linux 网关：外部转发+本机出站，Windows 暂不支持）、`application`（仅 Windows）、`lab` 或 `off` |
+| `capture.interfaces` | 空 | 网关模式下可选的外部入口网卡列表（如 `[eth0]`）；`scope: gateway` 下留空则接管所有非 `lo` 网卡 |
 | `capture.ipv4` / `ipv6` | `true` / `true` | 是否启用对应协议族的接管 |
 | `capture.port` | `15080` | 内核重定向的目标监听端口 |
 | `capture.udp` | `false` | 是否接管 UDP 流量 |
@@ -377,7 +379,7 @@ dns:
 
 - Linux ARM64：已在树莓派 4 上通过原生编译、配置校验、双栈 TPROXY、cgroup 防回环与服务启停测试。
 - Linux amd64：组件编译与单元测试已通过，宿主全局透明接管建议在目标发行版中确认。
-- Windows x64：WinDivert 报文捕获、本地转发及应用分流已测试通过；全局接管建议通过 `scripts/windows/manual-global-test-windows.ps1` 进行实机测试。
+- Windows x64：WinDivert 报文捕获、本地转发及应用分流已测试通过；全局接管建议通过 `scripts/windows/manual-global-test-windows.ps1` 进行实机测试。Windows 网关转发流量接管（`scope: gateway`）尚未实现，配置校验会明确拒绝。
 
 ## 开发规范
 
