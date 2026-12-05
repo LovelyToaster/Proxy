@@ -17,9 +17,12 @@ func TestNativeCaptureMode(t *testing.T) {
 		{name: "Windows global", platform: "windows", capture: Capture{Scope: "global"}, want: "windivert"},
 		{name: "Linux global", platform: "linux", capture: Capture{Scope: "global"}, want: "local"},
 		{name: "Linux gateway", platform: "linux", capture: Capture{Scope: "global", Interfaces: []string{"eth0"}}, want: "gateway"},
+		{name: "Linux gateway scope", platform: "linux", capture: Capture{Scope: "gateway"}, want: "gateway"},
+		{name: "Linux gateway scope with interfaces", platform: "linux", capture: Capture{Scope: "gateway", Interfaces: []string{"eth0"}}, want: "gateway"},
 		{name: "Linux application", platform: "linux", capture: Capture{Scope: "application"}, invalid: true},
 		{name: "Linux excludes", platform: "linux", capture: Capture{ExcludeApplications: []string{`C:\app.exe`}}, invalid: true},
 		{name: "Windows gateway", platform: "windows", capture: Capture{Interfaces: []string{"eth0"}}, invalid: true},
+		{name: "Windows gateway scope", platform: "windows", capture: Capture{Scope: "gateway"}, invalid: true},
 		{name: "unsupported", platform: "darwin", capture: Capture{Scope: "global"}, invalid: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

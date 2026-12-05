@@ -59,14 +59,21 @@ func TestUpstreamGroupSafety(t *testing.T) {
 
 func TestLocalUpstreamEndpoints(t *testing.T) {
 	c := config.Capture{Mode: "local", Scope: "global"}
-	got, err := localUpstreamEndpoints(c, nil, map[string]config.Outbound{"local": {Type: "socks5", Address: "127.0.0.1:7891"}, "remote": {Type: "http", Address: "203.0.113.1:8080"}, "direct": {Type: "direct"}})
+	outbounds := map[string]config.Outbound{"local": {Type: "socks5", Address: "127.0.0.1:7891"}, "remote": {Type: "http", Address: "203.0.113.1:8080"}, "direct": {Type: "direct"}}
+	got, err := localUpstreamEndpoints(c, nil, outbounds)
 	if err != nil || !reflect.DeepEqual(got, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:7891")}) {
 		t.Fatalf("%v %v", got, err)
 	}
 	c.Mode = "gateway"
+	c.Scope = "gateway"
+	got, err = localUpstreamEndpoints(c, nil, outbounds)
+	if err != nil || !reflect.DeepEqual(got, []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:7891")}) {
+		t.Fatalf("gateway scope failed to discover local upstream: %v %v", got, err)
+	}
+	c.Scope = "lab"
 	got, err = localUpstreamEndpoints(c, nil, map[string]config.Outbound{"bad": {Type: "http", Address: "bad"}})
 	if err != nil || len(got) != 0 {
-		t.Fatal("gateway local traffic must remain untouched")
+		t.Fatal("lab gateway traffic must remain untouched")
 	}
 }
 

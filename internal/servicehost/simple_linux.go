@@ -203,6 +203,13 @@ func setLinuxAutostart(ctx context.Context, enabled bool) error {
 	return systemCommand(ctx, "systemctl", operation, "proxyd.service")
 }
 
+func validateLinuxServiceCapture(c config.Capture) error {
+	if c.Mode != "off" && c.Scope != "global" && c.Scope != "gateway" {
+		return errors.New("automatic Linux capture service requires scope: global or gateway; use proxy run for isolated lab configurations")
+	}
+	return nil
+}
+
 func Install(executable, path, directory string, _ bool) error {
 	if err := requireLinuxManager(); err != nil {
 		return err
@@ -240,8 +247,8 @@ func Install(executable, path, directory string, _ bool) error {
 	if err != nil {
 		return err
 	}
-	if cfg.Capture.Mode != "off" && cfg.Capture.Scope != "global" {
-		return errors.New("automatic Linux capture service requires scope: global; use proxy run for isolated lab configurations")
+	if err := validateLinuxServiceCapture(cfg.Capture); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

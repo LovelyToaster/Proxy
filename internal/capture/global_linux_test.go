@@ -42,8 +42,15 @@ func TestGlobalRulesAndScope(t *testing.T) {
 	c.Mode = "gateway"
 	c.Interfaces = []string{"eth0"}
 	rules = nftRules("test", c)
-	if !strings.Contains(rules, `iifname "eth0"`) || strings.Contains(rules, "hook output") {
+	if !strings.Contains(rules, `iifname "eth0"`) || !strings.Contains(rules, "hook output") || !strings.Contains(rules, "chain gateway_capture") {
 		t.Fatal("gateway scope incorrect")
+	}
+	c.Scope = "lab"
+	c.CIDRs = []netip.Prefix{netip.MustParsePrefix("198.18.0.0/16")}
+	c.Ports = []uint16{443}
+	rules = nftRules("test", c)
+	if !strings.Contains(rules, `iifname "eth0"`) || strings.Contains(rules, "hook output") {
+		t.Fatal("lab gateway scope incorrect")
 	}
 }
 
@@ -111,5 +118,61 @@ func TestGlobalLinuxBypassesPrivateLANAndPreservesLocalDNS(t *testing.T) {
 		if scopeAllows(c, netip.MustParseAddrPort(nonDNS), "tcp") {
 			t.Fatalf("non-DNS local target %s captured when DNSHijack enabled", nonDNS)
 		}
+	}
+}
+
+func TestGatewayRulesAndSelfCapture(t *testing.T) {
+	c := config.Capture{Mode: "gateway", Scope: "gateway", IPv4: true, IPv6: true, Port: 15080, UDP: true}
+	rules := nftRules("test", c)
+	for _, want := range []string{
+		"chain local_upstreams",
+		"chain local_output",
+		"chain local_capture",
+		"chain gateway_capture",
+		`iifname "lo" return`,
+		"fib daddr type { broadcast, anycast, multicast } return",
+		"fib daddr type local return",
+		"ct direction reply return",
+		"jump local_upstreams",
+		"tproxy ip to :15080",
+		"tproxy ip6 to :15080",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("missing %q:\n%s", want, rules)
+		}
+	}
+	_, gatewayChain, found := strings.Cut(rules, "chain gateway_capture")
+	if !found {
+		t.Fatalf("missing gateway_capture chain:\n%s", rules)
+	}
+	if strings.Contains(gatewayChain, "meta skuid") {
+		t.Fatalf("prerouting gateway_capture must not use meta skuid:\n%s", gatewayChain)
+	}
+
+	c.Interfaces = []string{"eth0", "br-lan"}
+	c.DNSHijack = true
+	rules = nftRules("test", c)
+	for _, want := range []string{
+		`iifname "eth0"`,
+		`iifname "br-lan"`,
+		"fib daddr type local meta l4proto != { tcp, udp } return",
+		"fib daddr type local tcp dport != 53 return",
+		"fib daddr type local udp dport != 53 return",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Fatalf("missing %q:\n%s", want, rules)
+		}
+	}
+	if !scopeAllows(c, netip.MustParseAddrPort("192.168.1.1:53"), "udp") || !scopeAllows(c, netip.MustParseAddrPort("8.8.8.8:443"), "tcp") {
+		t.Fatal("gateway scopeAllows rejected valid traffic")
+	}
+	if scopeAllows(c, netip.MustParseAddrPort("192.168.1.1:445"), "tcp") {
+		t.Fatal("gateway scopeAllows captured non-DNS private LAN traffic")
+	}
+
+	lab := config.Capture{Mode: "gateway", Scope: "lab", IPv4: true, Port: 15080, Interfaces: []string{"eth0"}, CIDRs: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/16")}, Ports: []uint16{443}}
+	labRules := nftRules("test", lab)
+	if strings.Contains(labRules, "hook output") || strings.Contains(labRules, "local_upstreams") || !strings.Contains(labRules, "chain gateway_capture") {
+		t.Fatalf("lab gateway rules unexpected:\n%s", labRules)
 	}
 }

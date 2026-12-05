@@ -40,3 +40,29 @@ func TestLinuxGlobalCapture(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxGatewayCapture(t *testing.T) {
+	base := Capture{Mode: "gateway", Scope: "gateway", IPv4: true, IPv6: true, Port: 15080, UDP: true, DNSHijack: true}
+	if err := ValidateCapture(base); err != nil {
+		t.Fatal(err)
+	}
+	withIfaces := base
+	withIfaces.Interfaces = []string{"eth0", "br-lan"}
+	if err := ValidateCapture(withIfaces); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(*Capture){
+		"gateway scope with local mode": func(c *Capture) { c.Mode = "local" },
+		"loopback interface":            func(c *Capture) { c.Interfaces = []string{"lo"} },
+		"bad namespace":                 func(c *Capture) { c.Namespace = "host" },
+		"DNS port":                      func(c *Capture) { c.Ports = []uint16{53} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := base
+			change(&c)
+			if ValidateCapture(c) == nil {
+				t.Fatal("invalid gateway capture accepted")
+			}
+		})
+	}
+}

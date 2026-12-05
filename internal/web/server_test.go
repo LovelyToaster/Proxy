@@ -265,3 +265,20 @@ func TestWebServer(t *testing.T) {
 		}
 	})
 }
+
+func TestScopeText(t *testing.T) {
+	cases := []struct {
+		scope, mode string
+		want        string
+	}{
+		{"global", "local", "全局透明接管"},
+		{"gateway", "gateway", "网关透明接管"},
+		{"application", "windivert", "应用进程接管"},
+		{"global", "off", "未启用"},
+	}
+	for _, tc := range cases {
+		if got := ScopeText(tc.scope, tc.mode, true, true); got != tc.want {
+			t.Fatalf("ScopeText(%q, %q) = %q, want %q", tc.scope, tc.mode, got, tc.want)
+		}
+	}
+}

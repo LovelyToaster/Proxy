@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"proxy.local/m0/internal/config"
 )
 
 func TestManagedLinuxUnit(t *testing.T) {
@@ -63,5 +65,20 @@ func TestLinuxRuntimeRejectsSymlink(t *testing.T) {
 	}
 	if err := prepareLinuxRuntime(real, os.Geteuid(), os.Getegid()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateLinuxServiceCapture(t *testing.T) {
+	for _, c := range []config.Capture{
+		{Mode: "off"},
+		{Mode: "local", Scope: "global"},
+		{Mode: "gateway", Scope: "gateway"},
+	} {
+		if err := validateLinuxServiceCapture(c); err != nil {
+			t.Fatalf("unexpected rejection for %+v: %v", c, err)
+		}
+	}
+	if validateLinuxServiceCapture(config.Capture{Mode: "gateway", Scope: "lab"}) == nil {
+		t.Fatal("lab capture accepted by Linux automatic service")
 	}
 }

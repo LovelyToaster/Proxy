@@ -253,6 +253,9 @@ func (c *Capture) UnmarshalYAML(node *yaml.Node) error {
 func nativeCaptureMode(c Capture, platform string) (string, error) {
 	switch platform {
 	case "windows":
+		if c.Scope == "gateway" {
+			return "", errors.New("gateway capture is currently supported on Linux only")
+		}
 		if c.Namespace != "" || len(c.Interfaces) != 0 {
 			return "", errors.New("Linux namespace/interfaces capture options are unavailable on Windows")
 		}
@@ -261,7 +264,7 @@ func nativeCaptureMode(c Capture, platform string) (string, error) {
 		if c.Scope == "application" || c.WindowsApplication != "" || len(c.ExcludeApplications) != 0 {
 			return "", errors.New("Windows application capture options are unavailable on Linux")
 		}
-		if len(c.Interfaces) > 0 {
+		if c.Scope == "gateway" || len(c.Interfaces) > 0 {
 			return "gateway", nil
 		}
 		return "local", nil
@@ -414,6 +417,9 @@ func ValidateCapture(c Capture) error {
 		return nil
 	}
 	if c.Mode == "windivert" {
+		if c.Scope == "gateway" {
+			return errors.New("gateway capture is currently supported on Linux only")
+		}
 		if c.Scope != "global" && !windowsAppPath.MatchString(c.WindowsApplication) {
 			return errors.New("WinDivert requires an absolute windows_application .exe path")
 		}
@@ -461,20 +467,26 @@ func ValidateCapture(c Capture) error {
 	if c.Mode != "local" && c.Mode != "gateway" {
 		return errors.New("capture.mode must be off, local, gateway or windivert")
 	}
-	global := c.Scope == "global"
-	if c.Scope != "" && c.Scope != "lab" && !global {
-		return errors.New("Linux capture.scope must be lab or global")
+	hostScope := c.Scope == "global" || c.Scope == "gateway"
+	if c.Scope != "" && c.Scope != "lab" && !hostScope {
+		return errors.New("Linux capture.scope must be lab, global or gateway")
+	}
+	if c.Scope == "gateway" && c.Mode != "gateway" {
+		return errors.New("capture.scope: gateway requires gateway mode")
 	}
 	if c.WindowsApplication != "" || len(c.ExcludeApplications) != 0 {
 		return errors.New("Linux capture does not support Windows application selectors")
 	}
-	if (!global || c.Namespace != "") && !namespaceID.MatchString(c.Namespace) {
+	if (!hostScope || c.Namespace != "") && !namespaceID.MatchString(c.Namespace) {
 		return errors.New("capture.namespace must identify the isolated Linux network namespace")
 	}
-	if !c.IPv4 && !c.IPv6 || c.Port < 1024 || !global && (len(c.CIDRs) == 0 || len(c.Ports) == 0 && !c.DNSHijack) {
+	if !c.IPv4 && !c.IPv6 || c.Port < 1024 || !hostScope && (len(c.CIDRs) == 0 || len(c.Ports) == 0 && !c.DNSHijack) {
 		return errors.New("capture requires an address family, listener port, target CIDRs and target ports")
 	}
-	if (c.Mode == "gateway") != (len(c.Interfaces) > 0) {
+	if c.Mode == "local" && len(c.Interfaces) > 0 {
+		return errors.New("capture.interfaces is required for gateway mode only")
+	}
+	if c.Mode == "gateway" && c.Scope != "gateway" && len(c.Interfaces) == 0 {
 		return errors.New("capture.interfaces is required for gateway mode only")
 	}
 	if len(c.CIDRs) > 128 || len(c.Ports) > 64 || len(c.Interfaces) > 8 ||
@@ -487,13 +499,13 @@ func ValidateCapture(c Capture) error {
 		}
 	}
 	for _, prefix := range c.CIDRs {
-		if !prefix.IsValid() || !global && prefix.Bits() == 0 || prefix != prefix.Masked() || prefix.Addr().Is4In6() ||
+		if !prefix.IsValid() || !hostScope && prefix.Bits() == 0 || prefix != prefix.Masked() || prefix.Addr().Is4In6() ||
 			prefix.Addr().Is4() && !c.IPv4 || prefix.Addr().Is6() && !c.IPv6 {
 			return fmt.Errorf("invalid or disabled-family capture prefix %s", prefix)
 		}
 	}
 	for _, port := range c.Ports {
-		if port == 0 || port == c.Port || !global && port == 22 || port == 53 {
+		if port == 0 || port == c.Port || !hostScope && port == 22 || port == 53 {
 			return fmt.Errorf("port %d is excluded from ordinary capture; use dns.hijack for DNS 53", port)
 		}
 	}

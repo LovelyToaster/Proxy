@@ -280,6 +280,8 @@ func ScopeText(scope, mode string, ipv4, ipv6 bool) string {
 	switch strings.ToLower(scope) {
 	case "global":
 		return "全局透明接管"
+	case "gateway":
+		return "网关透明接管"
 	case "application":
 		return "应用进程接管"
 	default:

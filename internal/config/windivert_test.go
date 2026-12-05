@@ -64,4 +64,8 @@ func TestWinDivertGlobalScope(t *testing.T) {
 	if err := ValidateCapture(c); err != nil {
 		t.Fatal(err)
 	}
+	gw := Capture{Mode: "windivert", Scope: "gateway", IPv4: true, Port: 15090}
+	if ValidateCapture(gw) == nil {
+		t.Fatal("WinDivert accepted gateway scope")
+	}
 }

@@ -7,9 +7,18 @@ import (
 )
 
 func TestUpstreamReloadRequiresRestart(t *testing.T) {
-	for _, mode := range []string{"local", "windivert"} {
-		t.Run(mode, func(t *testing.T) {
-			c := config.Capture{Mode: mode, Scope: "global"}
+	for _, tc := range []struct {
+		name  string
+		mode  string
+		scope string
+	}{
+		{name: "local global", mode: "local", scope: "global"},
+		{name: "gateway gateway", mode: "gateway", scope: "gateway"},
+		{name: "gateway global", mode: "gateway", scope: "global"},
+		{name: "windivert global", mode: "windivert", scope: "global"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := config.Capture{Mode: tc.mode, Scope: tc.scope}
 			before := map[string]config.Outbound{"upstream": {Type: "socks5", Address: "127.0.0.1:7891"}}
 			after := map[string]config.Outbound{"upstream": {Type: "socks5", Address: "127.0.0.1:7892"}}
 			if ValidateUpstreamReload(c, before, after) == nil {
@@ -20,5 +29,11 @@ func TestUpstreamReloadRequiresRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+	lab := config.Capture{Mode: "gateway", Scope: "lab"}
+	before := map[string]config.Outbound{"upstream": {Type: "socks5", Address: "127.0.0.1:7891"}}
+	after := map[string]config.Outbound{"upstream": {Type: "socks5", Address: "127.0.0.1:7892"}}
+	if err := ValidateUpstreamReload(lab, before, after); err != nil {
+		t.Fatalf("lab gateway reload unexpectedly blocked: %v", err)
 	}
 }

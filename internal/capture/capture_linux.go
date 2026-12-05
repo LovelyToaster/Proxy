@@ -54,6 +54,18 @@ func checkNamespace(expected string, host ...bool) error {
 	return nil
 }
 
+func isHostScope(c config.Capture) bool {
+	return c.Scope == "global" || c.Scope == "gateway"
+}
+
+func isHostGateway(c config.Capture) bool {
+	return c.Mode == "gateway" && isHostScope(c)
+}
+
+func capturesLocal(c config.Capture) bool {
+	return c.Mode == "local" || isHostGateway(c)
+}
+
 func Listen(c config.Capture) ([]Listener, error) {
 	if c.Mode == "windivert" {
 		return nil, errors.New("WinDivert capture requires Windows")
@@ -61,11 +73,11 @@ func Listen(c config.Capture) ([]Listener, error) {
 	if c.Mode == "off" {
 		return nil, nil
 	}
-	if err := checkNamespace(c.Namespace, c.Scope == "global"); err != nil {
+	if err := checkNamespace(c.Namespace, isHostScope(c)); err != nil {
 		return nil, err
 	}
-	if c.Scope == "global" && c.Mode == "local" && os.Geteuid() == 0 {
-		return nil, errors.New("global local capture requires a dedicated non-root service UID with CAP_NET_ADMIN")
+	if isHostScope(c) && capturesLocal(c) && os.Geteuid() == 0 {
+		return nil, errors.New("global/gateway host capture requires a dedicated non-root service UID with CAP_NET_ADMIN")
 	}
 	if _, err := ownedTools(); err != nil {
 		return nil, err
@@ -106,11 +118,11 @@ func scopeAllows(c config.Capture, target netip.AddrPort, network string) bool {
 		if !c.DNSHijack {
 			return false
 		}
-	} else if network == "udp" && !c.UDP || !(c.Scope == "global" && len(c.Ports) == 0) && !slices.Contains(c.Ports, target.Port()) {
+	} else if network == "udp" && !c.UDP || !(isHostScope(c) && len(c.Ports) == 0) && !slices.Contains(c.Ports, target.Port()) {
 		return false
 	}
 	address := target.Addr().Unmap().WithZone("")
-	if c.Scope == "global" && len(c.CIDRs) == 0 {
+	if isHostScope(c) && len(c.CIDRs) == 0 {
 		if address.IsUnspecified() || address.IsMulticast() || address == netip.MustParseAddr("255.255.255.255") {
 			return false
 		}
@@ -158,7 +170,7 @@ func startLinux(c config.Capture, directory string, resolver *net.Resolver, upst
 			return nil, err
 		}
 	}
-	if err := checkNamespace(c.Namespace, c.Scope == "global"); err != nil {
+	if err := checkNamespace(c.Namespace, isHostScope(c)); err != nil {
 		return nil, err
 	}
 	// Persist the exact namespace even when global configuration omits it.
@@ -282,7 +294,7 @@ func RunGuard(directory string) (result error) {
 		return err
 	}
 	cfg := input.Capture
-	if err := checkNamespace(cfg.Namespace, cfg.Scope == "global"); err != nil {
+	if err := checkNamespace(cfg.Namespace, isHostScope(cfg)); err != nil {
 		return err
 	}
 	if err := config.ValidateCapture(cfg); err != nil {
@@ -427,17 +439,17 @@ func enabledFamilies(c config.Capture) []string {
 func nftRules(table string, c config.Capture, upstreams ...[]upstreamGroup) string {
 	var rules strings.Builder
 	fmt.Fprintf(&rules, "table inet %s {\n", table)
-	if c.Mode == "local" && c.Scope == "global" {
+	if isHostScope(c) && capturesLocal(c) {
 		rules.WriteString("chain local_upstreams {\n")
 		if len(upstreams) > 0 {
 			rules.WriteString(upstreamRules(upstreams[0]))
 		}
 		rules.WriteString("}\n")
 	}
-	if c.Mode == "local" {
+	if capturesLocal(c) {
 		rules.WriteString("chain local_output {\ntype route hook output priority mangle; policy accept;\n")
-		writeExclusions(&rules, c)
-		if c.Scope == "global" {
+		writeExclusions(&rules, c, c.DNSHijack || isHostScope(c))
+		if isHostScope(c) {
 			rules.WriteString("jump local_upstreams\n")
 		}
 		// Host services must keep replying directly to inbound connections.
@@ -453,13 +465,33 @@ func nftRules(table string, c config.Capture, upstreams ...[]upstreamGroup) stri
 			writeTProxy(&rules, c, "udp", "")
 		}
 		rules.WriteString("}\n")
-	} else {
+	}
+	if c.Mode == "gateway" {
 		rules.WriteString("chain gateway_capture {\ntype filter hook prerouting priority mangle; policy accept;\n")
-		writeExclusions(&rules, c)
-		for _, iface := range c.Interfaces {
-			writeTProxy(&rules, c, "tcp", iface)
+		rules.WriteString("iifname \"lo\" return\n")
+		writeExclusions(&rules, c, false)
+		if isHostScope(c) {
+			rules.WriteString("fib daddr type { broadcast, anycast, multicast } return\n")
+			if !c.DNSHijack {
+				rules.WriteString("fib daddr type local return\n")
+			} else {
+				rules.WriteString("fib daddr type local meta l4proto != { tcp, udp } return\n")
+				rules.WriteString("fib daddr type local tcp dport != 53 return\n")
+				rules.WriteString("fib daddr type local udp dport != 53 return\n")
+			}
+			rules.WriteString("ct direction reply return\n")
+		}
+		if len(c.Interfaces) > 0 {
+			for _, iface := range c.Interfaces {
+				writeTProxy(&rules, c, "tcp", iface)
+				if c.UDP || c.DNSHijack {
+					writeTProxy(&rules, c, "udp", iface)
+				}
+			}
+		} else {
+			writeTProxy(&rules, c, "tcp", "")
 			if c.UDP || c.DNSHijack {
-				writeTProxy(&rules, c, "udp", iface)
+				writeTProxy(&rules, c, "udp", "")
 			}
 		}
 		rules.WriteString("}\n")
@@ -474,8 +506,8 @@ func nftFamily(prefix netip.Prefix) string {
 	return "ip"
 }
 
-func writeExclusions(rules *strings.Builder, c config.Capture) {
-	if c.Mode == "local" && (c.DNSHijack || c.Scope == "global") {
+func writeExclusions(rules *strings.Builder, c config.Capture, includeSkuid bool) {
+	if includeSkuid {
 		fmt.Fprintf(rules, "meta skuid %d return\n", os.Geteuid())
 	}
 	fmt.Fprintf(rules, "meta mark & 0x%x != 0 return\n", bypassMark)
@@ -483,7 +515,7 @@ func writeExclusions(rules *strings.Builder, c config.Capture) {
 	rules.WriteString("ip6 daddr { ::/128, ff00::/8 } return\n")
 	localV4 := "127.0.0.0/8, 169.254.0.0/16"
 	localV6 := "::1/128, fe80::/10"
-	if c.Scope == "global" && len(c.CIDRs) == 0 {
+	if isHostScope(c) && len(c.CIDRs) == 0 {
 		localV4 += ", 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
 		localV6 += ", fc00::/7"
 	}
@@ -504,7 +536,7 @@ func writeTProxy(rules *strings.Builder, c config.Capture, network, iface string
 
 func writeMatches(rules *strings.Builder, c config.Capture, network, iface string, transparent bool) {
 	prefixes := c.CIDRs
-	if c.Scope == "global" && len(prefixes) == 0 {
+	if isHostScope(c) && len(prefixes) == 0 {
 		if c.IPv4 {
 			prefixes = append(prefixes, netip.MustParsePrefix("0.0.0.0/0"))
 		}
@@ -515,7 +547,7 @@ func writeMatches(rules *strings.Builder, c config.Capture, network, iface strin
 	for _, prefix := range prefixes {
 		family := nftFamily(prefix)
 		ports := []string{}
-		if c.Scope == "global" && len(c.Ports) == 0 && (network == "tcp" || c.UDP) {
+		if isHostScope(c) && len(c.Ports) == 0 && (network == "tcp" || c.UDP) {
 			// DNS remains opt-in, even when all ordinary ports are captured.
 			if c.DNSHijack {
 				ports = append(ports, "")

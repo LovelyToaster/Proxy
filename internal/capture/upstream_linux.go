@@ -28,7 +28,7 @@ type upstreamGroup struct {
 }
 
 func localUpstreamEndpoints(c config.Capture, resolver *net.Resolver, outbounds map[string]config.Outbound) ([]netip.AddrPort, error) {
-	if c.Mode != "local" || c.Scope != "global" {
+	if !isHostScope(c) || !capturesLocal(c) {
 		return nil, nil
 	}
 	addrs, err := net.InterfaceAddrs()

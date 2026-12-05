@@ -8,7 +8,9 @@ import (
 )
 
 func ValidateUpstreamReload(c config.Capture, before, after map[string]config.Outbound) error {
-	if c.Scope != "global" || (c.Mode != "local" && c.Mode != "windivert") {
+	hostLinux := (c.Scope == "global" || c.Scope == "gateway") && (c.Mode == "local" || c.Mode == "gateway")
+	hostWindows := c.Scope == "global" && c.Mode == "windivert"
+	if !hostLinux && !hostWindows {
 		return nil
 	}
 	endpoints := func(values map[string]config.Outbound) map[string]bool {

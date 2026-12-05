@@ -17,7 +17,7 @@ func ListenUDP(c config.Capture) ([]*PacketListener, error) {
 	if c.Mode == "off" || !c.UDP && !c.DNSHijack {
 		return nil, nil
 	}
-	if err := checkNamespace(c.Namespace, c.Scope == "global"); err != nil {
+	if err := checkNamespace(c.Namespace, isHostScope(c)); err != nil {
 		return nil, err
 	}
 	var result []*PacketListener

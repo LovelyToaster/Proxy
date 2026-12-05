@@ -185,7 +185,7 @@ func (t tools) prepare(cfg config.Capture, directory string, upstreams ...[]upst
 	if _, err := rand.Read(id); err != nil {
 		return journal{}, err
 	}
-	state := journal{Namespace: cfg.Namespace, HostAllowed: cfg.Scope == "global", Table: "proxy_m1_" + hex.EncodeToString(id)}
+	state := journal{Namespace: cfg.Namespace, HostAllowed: isHostScope(cfg), Table: "proxy_m1_" + hex.EncodeToString(id)}
 	{
 		state.IPv4, state.IPv6 = cfg.IPv4, cfg.IPv6
 		var ruleSets [][]map[string]any
