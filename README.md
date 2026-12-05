@@ -82,7 +82,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 ```
 
 - 依赖循环检测：SOCKS5/HTTP 节点域名、更新下载域名及未配置 bootstrap 的 DoH 域名均由 `dns.rules` 解析。若检测到 DNS 上游与出站代理之间存在循环依赖，加载配置时报错 `DNS dependency cycle`。
-- DNS 劫持：配置 `dns.hijack: true` 且 `dns.enabled: true` 时，接管 53 端口请求并转入内置 DNS 引擎处理。
+- DNS 劫持：配置 `dns.hijack: true` 且 `dns.enabled: true` 时，接管 53 端口请求并转入内置 DNS 引擎处理。启动前会检查本机 53 端口（UDP/TCP）是否已被其他服务（如 `dnsmasq`、`systemd-resolved` 等）占用；若存在冲突将直接报错并中止启动，避免透明回包绑定 53 端口失败导致静默超时。
 - DNS 缓存机制：默认启用 `arc` 算法与 Serve-Stale（宽限期 `24h`、返回保护 TTL `5s`，后台 SingleFlight 异步刷新），并每 `1h` 持久化至 `data/dns_cache.dat`；对无状态 EDNS0 选项（Padding/Cookie 等）及 `NODATA`/`NXDOMAIN` 否定响应（默认 `negative_ttl: 60s`，同时作为无 SOA 兜底与含 SOA 时的最大 TTL 上限）正常缓存，但否定响应不启用 Serve-Stale（过期即同步重查上游）且不持久化落盘；`type: system` 上游按当前系统 DNS 服务器列表签名隔离缓存，切换网络或重启后自动失效旧网络条目。
 
 ### 分流与出站

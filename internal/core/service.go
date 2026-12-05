@@ -216,6 +216,13 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 		defer webServer.Close()
 	}
 
+	if err := capture.CheckDNSHijackPort(cfg.Capture); err != nil {
+		closeListeners(listeners)
+		closePackets(packets)
+		closeControl()
+		return err
+	}
+
 	dnsServers, err := state.dns.Start()
 	if err != nil {
 		closeListeners(listeners)
@@ -369,10 +376,15 @@ func (s *state) interceptDNS(listener *capture.PacketListener) func([]byte, neti
 		s.dns.SubmitPacket(packet, func(answer []byte) error {
 			reply, err := listener.Reply(peer, target)
 			if err != nil {
+				logging.Warnf("DNS hijack reply socket for %s -> %s failed: %v", peer, target, err)
 				return err
 			}
 			defer reply.Close()
-			return reply.Write(answer)
+			if err := reply.Write(answer); err != nil {
+				logging.Warnf("DNS hijack reply write to %s (as %s) failed: %v", peer, target, err)
+				return err
+			}
+			return nil
 		})
 		return true
 	}

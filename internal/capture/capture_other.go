@@ -39,3 +39,5 @@ func ListenUDP(c config.Capture) ([]*PacketListener, error) {
 	}
 	return nil, unsupported
 }
+
+func CheckDNSHijackPort(config.Capture) error { return nil }
