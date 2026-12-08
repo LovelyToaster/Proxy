@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -160,12 +159,7 @@ func loadPersist(r io.Reader, now time.Time, stale staleOptions) ([]cacheSnapsho
 		}
 
 		// Filter expired entries
-		age := uint32(now.Sub(stored) / time.Second)
-		staleLimit := ttl
-		if stale.enabled {
-			staleLimit += uint32(math.Ceil(stale.staleTTL.Seconds()))
-		}
-		if age >= staleLimit {
+		if isSnapshotExpired(stored, ttl, now, stale) {
 			continue
 		}
 

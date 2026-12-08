@@ -2,7 +2,6 @@ package dnsengine
 
 import (
 	"container/list"
-	"math"
 	"sync"
 	"time"
 
@@ -118,12 +117,7 @@ func (c *lruCache) restore(items []cacheSnapshot, now time.Time) {
 		if item.Response == nil || isNegativeResponse(item.Response, item.Key.question.Qtype) {
 			continue
 		}
-		age := uint32(now.Sub(item.Stored) / time.Second)
-		staleLimit := item.TTL
-		if c.stale.enabled {
-			staleLimit += uint32(math.Ceil(c.stale.staleTTL.Seconds()))
-		}
-		if age >= staleLimit {
+		if isSnapshotExpired(item.Stored, item.TTL, now, c.stale) {
 			continue
 		}
 		size := item.Response.Len()

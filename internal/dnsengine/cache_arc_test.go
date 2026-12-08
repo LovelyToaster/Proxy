@@ -1,6 +1,7 @@
 package dnsengine
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 	"time"
@@ -285,5 +286,200 @@ func TestNegativeCacheNeverServesStale(t *testing.T) {
 				t.Fatalf("expected expired NODATA to miss (no stale), got state=%v msg=%v", state, got)
 			}
 		})
+	}
+}
+
+func assertARCInvariants(t *testing.T, c *arcCache) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t1, t2, b1, b2 := c.t1.Len(), c.t2.Len(), c.b1.Len(), c.b2.Len()
+	if t1+t2 > c.c {
+		t.Fatalf("ARC invariant violated: t1(%d)+t2(%d) > c(%d)", t1, t2, c.c)
+	}
+	if b1+b2 > c.c {
+		t.Fatalf("ARC invariant violated: b1(%d)+b2(%d) > c(%d)", b1, b2, c.c)
+	}
+	if t1+b1 > c.c {
+		t.Fatalf("ARC invariant violated: t1(%d)+b1(%d) > c(%d)", t1, b1, c.c)
+	}
+	if t1+t2+b1+b2 > 2*c.c {
+		t.Fatalf("ARC invariant violated: total(%d) > 2*c(%d)", t1+t2+b1+b2, 2*c.c)
+	}
+	if len(c.items) != t1+t2+b1+b2 {
+		t.Fatalf("ARC invariant violated: len(items)=%d != lists=%d", len(c.items), t1+t2+b1+b2)
+	}
+}
+
+func TestARCRecoversCapacityAfterExpiration(t *testing.T) {
+	const capSize = 32
+	stale := staleOptions{
+		enabled:  true,
+		staleTTL: 24 * time.Hour,
+		serveTTL: 5,
+	}
+	c := newARCCache(capSize, stale)
+	c.negativeTTL = 60
+	now := time.Now()
+
+	// 1. Churn 96 entries (mix of positive and negative, with some promoted to T2)
+	// so both T1/T2 and B1/B2 reach full capacity.
+	for i := range 96 {
+		name := fmt.Sprintf("init-%d.test.", i)
+		req := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		key, _ := makeKey("p", req)
+		if i%2 == 0 {
+			c.put(key, makeTestMsg(name, 60), now)
+		} else {
+			neg := new(dns.Msg).SetRcode(req, dns.RcodeNameError)
+			c.put(key, neg, now)
+		}
+		if i%3 == 0 {
+			c.get(key, req, now)
+		}
+		assertARCInvariants(t, c)
+	}
+	if c.size() != capSize {
+		t.Fatalf("expected full cache size %d, got %d", capSize, c.size())
+	}
+
+	// 2. Advance time past TTL + staleTTL so all live entries expire,
+	// then probe most live entries so get() deletes them down to 3 entries.
+	expiredAt := now.Add(25 * time.Hour)
+	var liveKeys []cacheKey
+	c.mu.Lock()
+	for e := c.t1.Front(); e != nil; e = e.Next() {
+		liveKeys = append(liveKeys, e.Value.(*arcEntry).key)
+	}
+	for e := c.t2.Front(); e != nil; e = e.Next() {
+		liveKeys = append(liveKeys, e.Value.(*arcEntry).key)
+	}
+	c.mu.Unlock()
+
+	for i := range len(liveKeys) - 3 {
+		k := liveKeys[i]
+		req := new(dns.Msg).SetQuestion(k.question.Name, k.question.Qtype)
+		if _, state := c.get(k, req, expiredAt); state != entryMiss {
+			t.Fatalf("expected expired entry %s to miss, got %v", k.question.Name, state)
+		}
+		assertARCInvariants(t, c)
+	}
+	if c.size() != 3 {
+		t.Fatalf("expected shrunk cache size 3, got %d", c.size())
+	}
+
+	// 3. Collect ghost keys from B1 and B2 and verify ghost-hit puts (Case 2 & Case 3)
+	// grow live cache size rather than evicting existing live entries.
+	var ghostKeys []cacheKey
+	c.mu.Lock()
+	for e := c.b1.Front(); e != nil; e = e.Next() {
+		ghostKeys = append(ghostKeys, e.Value.(*arcEntry).key)
+	}
+	for e := c.b2.Front(); e != nil; e = e.Next() {
+		ghostKeys = append(ghostKeys, e.Value.(*arcEntry).key)
+	}
+	c.mu.Unlock()
+	if len(ghostKeys) == 0 {
+		t.Fatal("expected non-empty ghost lists")
+	}
+
+	repopulateAt := expiredAt.Add(time.Second)
+	for i := 0; i < len(ghostKeys) && c.size() < capSize; i++ {
+		k := ghostKeys[i]
+		prevSize := c.size()
+		c.put(k, makeTestMsg(k.question.Name, 300), repopulateAt)
+		assertARCInvariants(t, c)
+		if c.size() != prevSize+1 {
+			t.Fatalf("expected ghost-hit put to grow cache from %d to %d, got %d", prevSize, prevSize+1, c.size())
+		}
+	}
+
+	// 4. Insert fresh keys (Case 4) until cache reaches full capacity again.
+	for i := 0; i < capSize; i++ {
+		name := fmt.Sprintf("recover-%d.test.", i)
+		req := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		key, _ := makeKey("p", req)
+		c.put(key, makeTestMsg(name, 300), repopulateAt)
+		assertARCInvariants(t, c)
+	}
+	if c.size() != capSize {
+		t.Fatalf("expected cache size to recover to %d, got %d", capSize, c.size())
+	}
+}
+
+func TestARCReplaceWhenT2EmptyAndPHigh(t *testing.T) {
+	c := newARCCache(4, staleOptions{})
+	now := time.Now()
+	c.p = float64(c.c)
+
+	for i := range 2 {
+		name := fmt.Sprintf("t1-%d.test.", i)
+		req := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		key, _ := makeKey("p", req)
+		c.put(key, makeTestMsg(name, 300), now)
+	}
+	if c.t1.Len() != 2 || c.t2.Len() != 0 {
+		t.Fatalf("expected t1=2, t2=0, got t1=%d, t2=%d", c.t1.Len(), c.t2.Len())
+	}
+
+	c.mu.Lock()
+	c.replace(false, c.p)
+	c.mu.Unlock()
+
+	if c.t1.Len() != 1 || c.b1.Len() != 1 {
+		t.Fatalf("expected replace to evict 1 entry from t1 to b1, got t1=%d, b1=%d", c.t1.Len(), c.b1.Len())
+	}
+	assertARCInvariants(t, c)
+
+	// Also verify enforceByteLimit terminates and evicts from T1 when T2 is empty and p == c.
+	c.mu.Lock()
+	remaining := c.t1.Front().Value.(*arcEntry)
+	c.bytes -= remaining.value.size
+	remaining.value.size = cacheByteLimit + 1024
+	c.bytes += remaining.value.size
+	c.enforceByteLimit()
+	c.mu.Unlock()
+	if c.bytes > cacheByteLimit || c.t1.Len() != 0 {
+		t.Fatalf("expected enforceByteLimit to clear oversized bytes from T1, got bytes=%d t1=%d", c.bytes, c.t1.Len())
+	}
+}
+
+func TestCacheAgeClockSkew(t *testing.T) {
+	stored := time.Now().Truncate(time.Second)
+	past := stored.Add(-10 * time.Minute)
+
+	req := new(dns.Msg).SetQuestion("skew.test.", dns.TypeA)
+	key, _ := makeKey("p", req)
+	resp := makeTestMsg("skew.test.", 60)
+
+	// 1. evaluate() with clock before stored must stay fresh
+	c := newARCCache(4, staleOptions{})
+	c.put(key, resp, stored)
+	got, state := c.get(key, req, past)
+	if state != entryFresh || got == nil {
+		t.Fatalf("expected fresh hit under backward clock skew, got state=%v", state)
+	}
+
+	// 2. loadPersist() and restore() with clock before stored must keep entry
+	snaps := c.snapshot()
+	var buf bytes.Buffer
+	if err := savePersist(&buf, snaps); err != nil {
+		t.Fatalf("savePersist failed: %v", err)
+	}
+	loaded, err := loadPersist(bytes.NewReader(buf.Bytes()), past, staleOptions{})
+	if err != nil || len(loaded) != 1 {
+		t.Fatalf("expected 1 persisted entry under backward clock skew, got len=%d err=%v", len(loaded), err)
+	}
+
+	arcRestored := newARCCache(4, staleOptions{})
+	arcRestored.restore(loaded, past)
+	if arcRestored.size() != 1 {
+		t.Fatalf("expected ARC restore to keep entry under backward clock skew, got %d", arcRestored.size())
+	}
+
+	lruRestored := newLRUCache(4, staleOptions{})
+	lruRestored.restore(loaded, past)
+	if lruRestored.size() != 1 {
+		t.Fatalf("expected LRU restore to keep entry under backward clock skew, got %d", lruRestored.size())
 	}
 }

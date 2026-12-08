@@ -144,7 +144,9 @@ func (c *arcCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 				delta = float64(b2Len) / float64(b1Len)
 			}
 			c.p = math.Min(float64(c.c), c.p+delta)
-			c.replace(false, c.p)
+			if c.t1.Len()+c.t2.Len() >= c.c {
+				c.replace(false, c.p)
+			}
 
 			c.b1.Remove(elem)
 			entry.loc = locT2
@@ -163,7 +165,9 @@ func (c *arcCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 				delta = float64(b1Len) / float64(b2Len)
 			}
 			c.p = math.Max(0.0, c.p-delta)
-			c.replace(true, c.p)
+			if c.t1.Len()+c.t2.Len() >= c.c {
+				c.replace(true, c.p)
+			}
 
 			c.b2.Remove(elem)
 			entry.loc = locT2
@@ -177,19 +181,27 @@ func (c *arcCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 
 	// Case 4: Complete miss
 	l1Len := c.t1.Len() + c.b1.Len()
-	if l1Len == c.c {
+	if l1Len >= c.c {
 		if c.t1.Len() < c.c {
-			c.removeGhost(c.b1.Back())
-			c.replace(false, c.p)
+			for c.t1.Len()+c.b1.Len() >= c.c && c.b1.Len() > 0 {
+				c.removeGhost(c.b1.Back())
+			}
+			if c.t1.Len()+c.t2.Len() >= c.c {
+				c.replace(false, c.p)
+			}
 		} else {
 			c.removeCachedElement(c.t1.Back())
 		}
-	} else if l1Len < c.c {
+	} else {
 		total := c.t1.Len() + c.t2.Len() + c.b1.Len() + c.b2.Len()
-		if total >= c.c {
-			if total >= 2*c.c {
+		if total >= 2*c.c {
+			if c.b2.Len() > 0 {
 				c.removeGhost(c.b2.Back())
+			} else if c.b1.Len() > 0 {
+				c.removeGhost(c.b1.Back())
 			}
+		}
+		if c.t1.Len()+c.t2.Len() >= c.c {
 			c.replace(false, c.p)
 		}
 	}
@@ -207,7 +219,7 @@ func (c *arcCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 
 func (c *arcCache) replace(inB2 bool, p float64) {
 	t1Len := c.t1.Len()
-	if t1Len > 0 && ((inB2 && float64(t1Len) == p) || float64(t1Len) > p) {
+	if t1Len > 0 && (c.t2.Len() == 0 || float64(t1Len) > p || (inB2 && float64(t1Len) == p)) {
 		// Evict LRU of T1 to MRU of B1
 		back := c.t1.Back()
 		entry := back.Value.(*arcEntry)
@@ -316,12 +328,7 @@ func (c *arcCache) restore(items []cacheSnapshot, now time.Time) {
 		if item.Response == nil || isNegativeResponse(item.Response, item.Key.question.Qtype) {
 			continue
 		}
-		age := uint32(now.Sub(item.Stored) / time.Second)
-		staleLimit := item.TTL
-		if c.stale.enabled {
-			staleLimit += uint32(math.Ceil(c.stale.staleTTL.Seconds()))
-		}
-		if age >= staleLimit {
+		if isSnapshotExpired(item.Stored, item.TTL, now, c.stale) {
 			continue
 		}
 		size := item.Response.Len()
@@ -329,7 +336,12 @@ func (c *arcCache) restore(items []cacheSnapshot, now time.Time) {
 			continue
 		}
 		if elem, ok := c.items[item.Key]; ok {
-			c.removeCachedElement(elem)
+			entry := elem.Value.(*arcEntry)
+			if entry.loc == locB1 || entry.loc == locB2 {
+				c.removeGhost(elem)
+			} else {
+				c.removeCachedElement(elem)
+			}
 		}
 		val := &cacheValue{
 			key:      item.Key,
@@ -353,5 +365,6 @@ func (c *arcCache) restore(items []cacheSnapshot, now time.Time) {
 		for c.t1.Len()+c.t2.Len() > c.c || c.bytes > cacheByteLimit {
 			c.replace(false, c.p)
 		}
+		c.enforceByteLimit()
 	}
 }

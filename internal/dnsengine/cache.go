@@ -92,8 +92,27 @@ func newCacheWithOptions(opts cacheOptions) dnsCache {
 	}
 }
 
+func cacheAge(now, stored time.Time) uint32 {
+	diff := now.Sub(stored)
+	if diff <= 0 {
+		return 0
+	}
+	return uint32(diff / time.Second)
+}
+
+func isSnapshotExpired(stored time.Time, ttl uint32, now time.Time, stale staleOptions) bool {
+	if stale.enabled && stale.staleTTL == 0 {
+		return false
+	}
+	staleLimit := ttl
+	if stale.enabled {
+		staleLimit += uint32(math.Ceil(stale.staleTTL.Seconds()))
+	}
+	return cacheAge(now, stored) >= staleLimit
+}
+
 func (v *cacheValue) evaluate(query *dns.Msg, now time.Time, stale staleOptions) (*dns.Msg, entryState) {
-	age := uint32(now.Sub(v.stored) / time.Second)
+	age := cacheAge(now, v.stored)
 	if age < v.ttl {
 		result := v.response.Copy()
 		result.Id = query.Id
