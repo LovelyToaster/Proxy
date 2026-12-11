@@ -33,15 +33,18 @@ func (e *Engine) HandleStream(conn net.Conn) {
 
 // SubmitPacket applies backpressure before copying or starting a worker.
 func (e *Engine) SubmitPacket(packet []byte, send func([]byte) error) {
+	start := time.Now()
 	e.queries.Add(1)
 	if len(packet) > 4096 {
 		e.failed.Add(1)
+		e.recordLatency(outcomeFailure, time.Since(start))
 		return
 	}
 	select {
 	case e.workers <- struct{}{}:
 	default:
 		e.failed.Add(1)
+		e.recordLatency(outcomeFailure, time.Since(start))
 		return
 	}
 	bufPtr := dnsPacketPool.Get().(*[]byte)
@@ -54,13 +57,17 @@ func (e *Engine) SubmitPacket(packet []byte, send func([]byte) error) {
 		dnsPacketPool.Put(bufPtr)
 		if err != nil || q.Response {
 			e.failed.Add(1)
+			e.recordLatency(outcomeFailure, time.Since(start))
 			return
 		}
-		answer := e.answer(q)
+		answer, outcome := e.answer(q)
 		truncate(q, answer)
 		wire, err := answer.Pack()
 		if err != nil || send(wire) != nil {
 			e.failed.Add(1)
+			e.recordLatency(outcomeFailure, time.Since(start))
+			return
 		}
+		e.recordLatency(outcome, time.Since(start))
 	})
 }

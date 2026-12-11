@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -51,8 +52,55 @@ type Engine struct {
 	systemBypass         atomic.Uint64
 	fallbacks            atomic.Uint64
 	failed               atomic.Uint64
+	latencyFresh         latencyCounter
+	latencyStale         latencyCounter
+	latencyUpstream      latencyCounter
+	latencyFailure       latencyCounter
 	packets              sync.WaitGroup
 	upstreamRequests     sync.Map
+}
+
+type queryOutcome uint8
+
+const (
+	outcomeUpstream queryOutcome = iota
+	outcomeFresh
+	outcomeStale
+	outcomeFailure
+)
+
+type latencyCounter struct {
+	count   atomic.Uint64
+	totalNs atomic.Uint64
+}
+
+func (c *latencyCounter) record(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.count.Add(1)
+	c.totalNs.Add(uint64(d))
+}
+
+func (c *latencyCounter) snapshot() (uint64, uint64) {
+	return c.count.Load(), c.totalNs.Load()
+}
+
+func roundLatencyMs(totalNs, count uint64) float64 {
+	if count == 0 {
+		return 0
+	}
+	ms := float64(totalNs) / float64(count) / float64(time.Millisecond)
+	return math.Round(ms*10000) / 10000
+}
+
+// LatencyStats holds cumulative average DNS query processing latency in milliseconds.
+type LatencyStats struct {
+	OverallMs  float64 `json:"overall_ms"`
+	FreshMs    float64 `json:"fresh_ms"`
+	StaleMs    float64 `json:"stale_ms"`
+	UpstreamMs float64 `json:"upstream_ms"`
+	FailureMs  float64 `json:"failure_ms"`
 }
 
 type compiledRule struct {
@@ -85,6 +133,7 @@ type Status struct {
 	Cached               int               `json:"cached"`
 	Fallbacks            uint64            `json:"fallbacks"`
 	Failures             uint64            `json:"failures"`
+	Latency              LatencyStats      `json:"latency"`
 	UpstreamRequests     map[string]uint64 `json:"upstream_requests"`
 }
 
@@ -201,11 +250,25 @@ func (e *Engine) Status() Status {
 	defer e.policyMu.RUnlock()
 	requests := make(map[string]uint64)
 	e.upstreamRequests.Range(func(key, value any) bool { requests[key.(string)] = value.(*atomic.Uint64).Load(); return true })
+	freshCnt, freshNs := e.latencyFresh.snapshot()
+	staleCnt, staleNs := e.latencyStale.snapshot()
+	upCnt, upNs := e.latencyUpstream.snapshot()
+	failCnt, failNs := e.latencyFailure.snapshot()
+	totalCnt := freshCnt + staleCnt + upCnt + failCnt
+	totalNs := freshNs + staleNs + upNs + failNs
 	return Status{
 		Enabled: true, Listen: e.listen, Queries: e.queries.Load(), CacheHits: e.hits.Load(), StaleHits: e.staleHits.Load(),
 		UncacheableQueries: e.uncacheableQueries.Load(), UncacheableResponses: e.uncacheableResponses.Load(),
 		NegativeNoSOA: e.negativeNoSOA.Load(), SystemBypass: e.systemBypass.Load(),
-		Cached: e.cache.size(), Fallbacks: e.fallbacks.Load(), Failures: e.failed.Load(), UpstreamRequests: requests,
+		Cached: e.cache.size(), Fallbacks: e.fallbacks.Load(), Failures: e.failed.Load(),
+		Latency: LatencyStats{
+			OverallMs:  roundLatencyMs(totalNs, totalCnt),
+			FreshMs:    roundLatencyMs(freshNs, freshCnt),
+			StaleMs:    roundLatencyMs(staleNs, staleCnt),
+			UpstreamMs: roundLatencyMs(upNs, upCnt),
+			FailureMs:  roundLatencyMs(failNs, failCnt),
+		},
+		UpstreamRequests: requests,
 	}
 }
 
@@ -307,16 +370,36 @@ func (e *Engine) ServeDNS(w dns.ResponseWriter, query *dns.Msg) {
 	w.WriteMsg(response)
 }
 
+func (e *Engine) recordLatency(outcome queryOutcome, d time.Duration) {
+	if e == nil {
+		return
+	}
+	switch outcome {
+	case outcomeFresh:
+		e.latencyFresh.record(d)
+	case outcomeStale:
+		e.latencyStale.record(d)
+	case outcomeFailure:
+		e.latencyFailure.record(d)
+	default:
+		e.latencyUpstream.record(d)
+	}
+}
+
 func (e *Engine) handle(query *dns.Msg) *dns.Msg {
+	start := time.Now()
 	e.queries.Add(1)
 	select {
 	case e.workers <- struct{}{}:
 		defer func() { <-e.workers }()
 	default:
 		e.failed.Add(1)
+		e.recordLatency(outcomeFailure, time.Since(start))
 		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure)
 	}
-	return e.answer(query)
+	resp, outcome := e.answer(query)
+	e.recordLatency(outcome, time.Since(start))
+	return resp
 }
 
 func truncate(query, response *dns.Msg) {
@@ -353,24 +436,24 @@ func (e *Engine) exchangeWithFallback(policy string, up upstream.Upstream, fallb
 	return response, fallback, err
 }
 
-func (e *Engine) answer(query *dns.Msg) *dns.Msg {
-	resp := e.answerCore(query)
+func (e *Engine) answer(query *dns.Msg) (*dns.Msg, queryOutcome) {
+	resp, outcome := e.answerCore(query)
 	if e.fallbackMap != nil && resp != nil && resp.Rcode == dns.RcodeSuccess && len(query.Question) == 1 {
 		e.fallbackMap.record(query.Question[0].Name, resp.Answer, time.Now())
 	}
-	return resp
+	return resp, outcome
 }
 
-func (e *Engine) answerCore(query *dns.Msg) *dns.Msg {
+func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 	if query.Opcode != dns.OpcodeQuery {
-		return new(dns.Msg).SetRcode(query, dns.RcodeNotImplemented)
+		return new(dns.Msg).SetRcode(query, dns.RcodeNotImplemented), outcomeUpstream
 	}
 	if len(query.Question) != 1 {
-		return new(dns.Msg).SetRcode(query, dns.RcodeFormatError)
+		return new(dns.Msg).SetRcode(query, dns.RcodeFormatError), outcomeUpstream
 	}
 	question := query.Question[0]
 	if question.Qtype == dns.TypeAXFR || question.Qtype == dns.TypeIXFR {
-		return new(dns.Msg).SetRcode(query, dns.RcodeRefused)
+		return new(dns.Msg).SetRcode(query, dns.RcodeRefused), outcomeUpstream
 	}
 	e.policyMu.RLock()
 	policy := e.policy(question.Name)
@@ -396,14 +479,14 @@ func (e *Engine) answerCore(query *dns.Msg) *dns.Msg {
 		if state == entryFresh {
 			e.hits.Add(1)
 			logging.Debugf("DNS cache hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
-			return found
+			return found, outcomeFresh
 		}
 		if state == entryStale {
 			e.hits.Add(1)
 			e.staleHits.Add(1)
 			logging.Debugf("DNS stale hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
 			e.refreshAsync(policy, key)
-			return found
+			return found, outcomeStale
 		}
 		v, _, _ := e.missGroup.Do(key.string(), func() (any, error) {
 			response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, query)
@@ -421,36 +504,40 @@ func (e *Engine) answerCore(query *dns.Msg) *dns.Msg {
 			logging.Warnf("DNS upstream %s: %v", policy, res.err)
 			if staleMsg, state := cache.get(key, query, time.Now()); state == entryStale {
 				e.staleHits.Add(1)
-				return staleMsg
+				return staleMsg, outcomeFailure
 			}
-			return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure)
+			return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure), outcomeFailure
 		}
+		outcome := outcomeUpstream
 		if res.response.Rcode == dns.RcodeServerFailure {
 			e.failed.Add(1)
+			outcome = outcomeFailure
 			if staleMsg, state := cache.get(key, query, time.Now()); state == entryStale {
 				e.staleHits.Add(1)
-				return staleMsg
+				return staleMsg, outcomeFailure
 			}
 		}
 		out := res.response.Copy()
 		out.Id = query.Id
 		out.Question = append(out.Question[:0], query.Question...)
-		return out
+		return out, outcome
 	}
 
 	response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, query)
 	if err != nil {
 		e.failed.Add(1)
 		logging.Warnf("DNS upstream %s: %v", policy, err)
-		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure)
+		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure), outcomeFailure
 	}
 	logging.Debugf("DNS resolved %s type=%s policy=%s fallback=%v rcode=%s", question.Name, dns.TypeToString[question.Qtype], policy, fallback, dns.RcodeToString[response.Rcode])
+	outcome := outcomeUpstream
 	if response.Rcode == dns.RcodeServerFailure {
 		e.failed.Add(1)
+		outcome = outcomeFailure
 	}
 	response.Id = query.Id
 	response.Question = append(response.Question[:0], query.Question...)
-	return response
+	return response, outcome
 }
 
 func (e *Engine) refreshAsync(policy string, key cacheKey) {

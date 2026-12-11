@@ -166,7 +166,7 @@ func TestEngineMissSingleFlightAndMetrics(t *testing.T) {
 			defer wg.Done()
 			q := new(dns.Msg).SetQuestion("sf.example.com.", dns.TypeA)
 			q.Id = uint16(1000 + idx)
-			results[idx] = e.answer(q)
+			results[idx], _ = e.answer(q)
 		}(i)
 	}
 
@@ -193,7 +193,7 @@ func TestEngineMissSingleFlightAndMetrics(t *testing.T) {
 		SourceNetmask: 24,
 		Address:       net.ParseIP("10.0.0.0").To4(),
 	})
-	_ = e.answer(ecsQ)
+	_, _ = e.answer(ecsQ)
 	st := e.Status()
 	if st.UncacheableQueries != 1 {
 		t.Fatalf("expected UncacheableQueries=1, got %d", st.UncacheableQueries)

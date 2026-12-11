@@ -228,7 +228,7 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 		req.Id = dns.Id()
 		req.RecursionDesired = true
 		req.SetQuestion(dns.Fqdn(domain), dns.TypeA)
-		resp := e.answer(req)
+		resp, _ := e.answer(req)
 		if resp == nil || (resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError) {
 			return []netip.Addr(nil), nil
 		}
