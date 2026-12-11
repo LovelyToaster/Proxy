@@ -328,7 +328,7 @@ dns:
 
 在配置文件中启用 `web.enabled: true`（或指定 `web.listen`）后，可通过浏览器访问控制台（默认 `http://127.0.0.1:9100`）：
 - 实时查看当前驱动/模式、活动连接（含还原后的真实源地址）与 UDP 会话统计；
-- 查看 DNS 命中率、缓存条目数、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
+- 查看 DNS 命中率、缓存条目数、累计平均处理延迟（总体及过期缓存命中、有效缓存命中、上游查询、查询失败各分类耗时，按 `µs`/`ms`/`s` 自适应展示）、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
 - 查看分级滚动内存日志（支持关键词搜索与按级别筛选），并支持在页面中**临时切换运行期日志级别**（如临时开启 `debug` 排查 TCP/UDP 分流与 DNS 解析路径）；临时调整仅在当前运行期生效，不回写配置文件，点击“恢复默认”、执行重载配置（`Reload`）或重启服务后将自动恢复为配置默认级别；
 - 支持一键触发配置重载（Reload）或清空 DNS 缓存（Flush）。
 

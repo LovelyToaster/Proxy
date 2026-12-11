@@ -735,6 +735,13 @@ func (s *state) Overview() (web.OverviewData, error) {
 		} else {
 			dnsOverview.HitRate = "0%"
 		}
+		dnsOverview.Latency = web.DNSLatency{
+			OverallMs:  dnsStat.Latency.OverallMs,
+			FreshMs:    dnsStat.Latency.FreshMs,
+			StaleMs:    dnsStat.Latency.StaleMs,
+			UpstreamMs: dnsStat.Latency.UpstreamMs,
+			FailureMs:  dnsStat.Latency.FailureMs,
+		}
 		dnsOverview.UpstreamRequests = dnsStat.UpstreamRequests
 	}
 

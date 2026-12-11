@@ -504,7 +504,7 @@ body {
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  gap: 32px;
+  gap: 24px;
   padding: 8px 0;
 }
 
@@ -521,7 +521,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  min-width: 240px;
+  flex: 1;
+  min-width: 0;
+  max-width: 380px;
 }
 
 .legend-row {
@@ -540,14 +542,27 @@ body {
 
 .legend-title {
   flex: 1;
+  min-width: 84px;
   font-weight: 500;
   font-size: 14.5px;
+  white-space: nowrap;
 }
 
 .legend-stat {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 14px;
   color: var(--text-muted);
+  white-space: nowrap;
+  text-align: right;
+}
+
+.legend-latency {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 14px;
+  color: var(--text-muted);
+  min-width: 72px;
+  text-align: right;
+  white-space: nowrap;
 }
 
 /* 日志面板 */
@@ -779,5 +794,38 @@ body {
 
   .content-area {
     padding: 16px;
+  }
+
+  .section-box {
+    height: auto;
+    min-height: 380px;
+  }
+
+  .pie-wrapper {
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .pie-legend {
+    width: 100%;
+    max-width: none;
+  }
+
+  .legend-row {
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .legend-title {
+    font-size: 13.5px;
+  }
+
+  .legend-stat {
+    font-size: 13px;
+  }
+
+  .legend-latency {
+    min-width: 64px;
+    font-size: 13px;
   }
 }

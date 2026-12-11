@@ -26,6 +26,15 @@ type ActiveConn struct {
 	Duration    string `json:"duration"`
 }
 
+// DNSLatency represents cumulative average DNS processing latency in milliseconds.
+type DNSLatency struct {
+	OverallMs  float64 `json:"overall_ms"`
+	FreshMs    float64 `json:"fresh_ms"`
+	StaleMs    float64 `json:"stale_ms"`
+	UpstreamMs float64 `json:"upstream_ms"`
+	FailureMs  float64 `json:"failure_ms"`
+}
+
 // DNSOverview represents DNS resolution statistics.
 type DNSOverview struct {
 	Enabled              bool              `json:"enabled"`
@@ -43,6 +52,7 @@ type DNSOverview struct {
 	Cached               int               `json:"cached"`
 	MaxEntries           int               `json:"max_entries"`
 	HitRate              string            `json:"hit_rate"`
+	Latency              DNSLatency        `json:"latency"`
 	UpstreamRequests     map[string]uint64 `json:"upstream_requests,omitempty"`
 }
 

@@ -205,8 +205,11 @@ function renderOverview(data, forceRender = false) {
     const cached = data.dns_stats.cached || 0;
     const maxEntries = data.dns_stats.max_entries || 4096;
     const hitRate = data.dns_stats.hit_rate || '0%';
+    const queries = data.dns_stats.queries || 0;
+    const latency = data.dns_stats.latency || {};
+    const overallLatency = formatLatencyMs(latency.overall_ms, queries);
     if (dnsCachedElem) dnsCachedElem.innerText = `${cached} 条 / ${maxEntries} 条`;
-    if (dnsSubElem) dnsSubElem.innerText = `命中率 ${hitRate}`;
+    if (dnsSubElem) dnsSubElem.innerText = `命中率 ${hitRate} · 平均延迟 ${overallLatency}`;
   }
 
   // 出站分流统计（带进度横条，按数量降序排列）
@@ -322,12 +325,31 @@ function renderOverview(data, forceRender = false) {
   renderDNSPieChart(data.dns_stats, forceRender);
 }
 
+function formatLatencyMs(ms, count) {
+  if (!count || count <= 0 || typeof ms !== 'number' || !Number.isFinite(ms)) {
+    return '--';
+  }
+  const val = Math.max(0, ms);
+  if (val < 0.99995) {
+    const us = val * 1000;
+    if (us < 0.1) return '< 0.1 µs';
+    return `${us.toFixed(1)} µs`;
+  }
+  if (val < 999.95) {
+    return `${val.toFixed(1)} ms`;
+  }
+  return `${(val / 1000).toFixed(1)} s`;
+}
+
 function renderDNSPieChart(dns, forceRender = false) {
   const canvas = document.getElementById('dns-pie-canvas');
   const legend = document.getElementById('dns-pie-legend');
   if (!canvas || !legend) return;
 
-  const pieSig = dns ? `${dns.queries || 0}:${dns.stale_hits || 0}:${dns.fresh_hits || 0}:${dns.other_queries || 0}:${dns.failures || 0}` : 'empty';
+  const latency = (dns && dns.latency) || {};
+  const pieSig = dns
+    ? `${dns.queries || 0}:${dns.stale_hits || 0}:${dns.fresh_hits || 0}:${dns.other_queries || 0}:${dns.failures || 0}:${latency.stale_ms || 0}:${latency.fresh_ms || 0}:${latency.upstream_ms || 0}:${latency.failure_ms || 0}`
+    : 'empty';
   if (!forceRender && pieSig === lastDNSPieSig) return;
   lastDNSPieSig = pieSig;
 
@@ -345,21 +367,23 @@ function renderDNSPieChart(dns, forceRender = false) {
 
   const isDark = document.documentElement.classList.contains('dark');
   const items = [
-    { name: '过期缓存命中', count: stale, color: isDark ? '#fbbf24' : '#f59e0b' },
-    { name: '有效缓存命中', count: fresh, color: isDark ? '#34d399' : '#10b981' },
-    { name: '上游查询', count: other, color: isDark ? '#60a5fa' : '#3b82f6' },
-    { name: '查询失败', count: fail, color: isDark ? '#f87171' : '#ef4444' }
+    { name: '过期缓存命中', count: stale, latencyMs: latency.stale_ms, color: isDark ? '#fbbf24' : '#f59e0b' },
+    { name: '有效缓存命中', count: fresh, latencyMs: latency.fresh_ms, color: isDark ? '#34d399' : '#10b981' },
+    { name: '上游查询', count: other, latencyMs: latency.upstream_ms, color: isDark ? '#60a5fa' : '#3b82f6' },
+    { name: '查询失败', count: fail, latencyMs: latency.failure_ms, color: isDark ? '#f87171' : '#ef4444' }
   ];
 
   drawPieSlices(canvas, items, total);
 
   legend.innerHTML = items.map(it => {
     const pct = total > 0 ? ((it.count / total) * 100).toFixed(1) : '0.0';
+    const latencyText = formatLatencyMs(it.latencyMs, it.count);
     return `
       <div class="legend-row">
         <span class="legend-color" style="background-color: ${it.color};"></span>
         <span class="legend-title">${it.name}</span>
         <span class="legend-stat">${it.count.toLocaleString()} 次 (${pct}%)</span>
+        <span class="legend-latency" title="平均处理延迟">${latencyText}</span>
       </div>
     `;
   }).join('');

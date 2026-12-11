@@ -71,7 +71,20 @@ func TestWebServer(t *testing.T) {
 				{ID: 1, Source: "127.0.0.1:1000", Destination: "1.1.1.1:443", Outbound: "direct", Duration: "10s"},
 			},
 			UDPStats: session.Stats{Active: 2},
-			DNSStats: DNSOverview{Enabled: true, Queries: 200, CacheHits: 150, Cached: 40, HitRate: "75%"},
+			DNSStats: DNSOverview{
+				Enabled:   true,
+				Queries:   200,
+				CacheHits: 150,
+				Cached:    40,
+				HitRate:   "75%",
+				Latency: DNSLatency{
+					OverallMs:  3.4567,
+					FreshMs:    0.0425,
+					StaleMs:    0.0681,
+					UpstreamMs: 12.34,
+					FailureMs:  45.6,
+				},
+			},
 		},
 		logsBuf: buf,
 		logger:  logging.New(nil, buf),
@@ -116,12 +129,18 @@ func TestWebServer(t *testing.T) {
 		if recCSS.Code != http.StatusOK {
 			t.Fatalf("GET /style.css status = %d", recCSS.Code)
 		}
+		if !strings.Contains(recCSS.Body.String(), ".legend-latency") {
+			t.Fatalf("expected .legend-latency style in style.css")
+		}
 
 		recJS := httptest.NewRecorder()
 		reqJS := httptest.NewRequest(http.MethodGet, "/app.js", nil)
 		handler.ServeHTTP(recJS, reqJS)
 		if recJS.Code != http.StatusOK {
 			t.Fatalf("GET /app.js status = %d", recJS.Code)
+		}
+		if !strings.Contains(recJS.Body.String(), "formatLatencyMs") {
+			t.Fatalf("expected formatLatencyMs helper in app.js")
 		}
 
 		etag := rec.Header().Get("ETag")
@@ -155,6 +174,11 @@ func TestWebServer(t *testing.T) {
 		}
 		if data.Driver != "WinDivert" || data.ActiveTCP != 5 || len(data.Connected) != 2 {
 			t.Fatalf("unexpected overview data: %+v", data)
+		}
+		if data.DNSStats.Latency.OverallMs != 3.4567 || data.DNSStats.Latency.FreshMs != 0.0425 ||
+			data.DNSStats.Latency.StaleMs != 0.0681 || data.DNSStats.Latency.UpstreamMs != 12.34 ||
+			data.DNSStats.Latency.FailureMs != 45.6 {
+			t.Fatalf("unexpected DNS latency data: %+v", data.DNSStats.Latency)
 		}
 	})
 
