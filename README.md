@@ -90,7 +90,10 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 规则按配置顺序依次匹配：`cidr`（IP 或网段）、`geoip`（国家代码库）、`port`（目标端口）、`network`（协议类型）。
 - 未命中的流量由末尾未设条件的默认规则处理。
-- 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。
+- 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
+- UDP 发送队列按缓冲区容量分档，直连与代理共享 8 MiB 预算，含正在发送的包。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。超预算丢包已包含在总丢包数中。
+- DNS 过期缓存的后台刷新对同一键合并，最多并发 16 个。满载时仍返回允许使用的过期答案，后续命中可重试。清空缓存和重载后，旧请求不能回填；磁盘缓存删除失败会单独报错。
+- DNS 配置和使用的出站配置相同时，重载保留当前内存缓存。启动时仅恢复策略标识匹配的持久缓存。首次升级会忽略没有标识的旧记录，按需重新解析。
 
 ## 快速上手
 
@@ -246,7 +249,7 @@ dns:
 | `dns.cache.stale.serve_ttl` | `5s` | 返回过期缓存时重写给客户端的保护 TTL |
 | `dns.cache.persist.enabled` | `true` | 是否启用 DNS 缓存本地持久化 |
 | `dns.cache.persist.file` | `data/dns_cache.dat` | DNS 缓存持久化文件路径（相对于配置文件目录） |
-| `dns.cache.persist.sync_interval` | `1h` | 后台定期落盘间隔（`0s` 仅在退出/重载时保存） |
+| `dns.cache.persist.sync_interval` | `1h` | 后台定期落盘间隔（`0s` 仅在正常退出时保存） |
 | `routing.geoip_db` | `data/geoip.dat` | GeoIP 数据文件路径（相对于配置文件目录） |
 | `dns.geosite_file` | `data/geosite.dat`| GeoSite 数据文件路径（相对于配置文件目录） |
 | `geo.geoip.url` | `Loyalsoldier/v2ray-rules-dat` 最新 `geoip.dat` | `proxy geo update` 默认拉取的 GeoIP 数据源，可在配置中覆盖 |
@@ -331,7 +334,7 @@ dns:
 - 实时查看当前驱动/模式、活动连接（含还原后的真实源地址）与 UDP 会话统计；
 - 查看 DNS 命中率、缓存条目数、累计平均处理延迟（总体及过期缓存命中、有效缓存命中、上游查询、查询失败各分类耗时，按 `µs`/`ms`/`s` 自适应展示）、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
 - 查看分级滚动内存日志（支持关键词搜索与按级别筛选），并支持在页面中**临时切换运行期日志级别**（如临时开启 `debug` 排查 TCP/UDP 分流与 DNS 解析路径）；临时调整仅在当前运行期生效，不回写配置文件，点击“恢复默认”、执行重载配置（`Reload`）或重启服务后将自动恢复为配置默认级别；
-- 支持一键触发配置重载（Reload）或清空 DNS 缓存（Flush）。
+- 支持一键触发配置重载（Reload）或清空 DNS 缓存（Flush）。概览显示 UDP 发送队列用量和超预算丢包数，连接表按 ID 增量更新。刷新失败会标明数据已过期及上次更新时间，恢复后提示自动消失。
 
 ## 系统服务
 
@@ -372,6 +375,8 @@ dns:
 
 ### 测试脚本
 
+- 控制台请求状态回归测试可在 Windows 和 Linux 运行 `node --test internal/web/overview.test.cjs`，使用 Node.js 内置测试工具，无需安装第三方包。
+
 - Windows：
   - `scripts/windows/m1-windows.ps1`：编译并验证回环转发与服务启停。
   - `scripts/windows/windivert-smoke-windows.ps1`：驱动加载、抓包与卸载测试。
@@ -381,6 +386,7 @@ dns:
   - `scripts/windows/throughput-windows.ps1`：Windows 双栈与 WinDivert 吞吐测速与 CPU/RSS 采集。
 - Linux（在隔离网络命名空间运行，不修改宿主机网络）：
   - `scripts/linux/global-linux.sh`：验证双栈全局接管（含 ULA 旁路）与清理逻辑。
+  - `scripts/linux/m2-linux.sh`：验证本机及网关双栈 UDP 多目标复用、超时与清理。使用 Python 3 读取状态 JSON，核对会话和发送队列归零。
   - `scripts/linux/m3-linux.sh`：验证 53 端口 DNS 接管与系统 DNS 解析。
   - `scripts/linux/upstream-bypass-linux.sh`：验证 cgroup v2 本地 SOCKS5/Docker 上游豁免。
   - `scripts/linux/throughput-linux.sh`：Linux 命名空间吞吐与延迟基准测试。
