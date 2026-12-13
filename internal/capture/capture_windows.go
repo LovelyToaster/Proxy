@@ -32,7 +32,7 @@ func Listen(c config.Capture, keepAlive ...config.TCPKeepAlive) ([]Listener, err
 		if !family.enabled {
 			continue
 		}
-		if c.Scope == "application" || c.Scope == "global" {
+		if c.Scope == "application" || c.Scope == "global" || c.Scope == "gateway" {
 			if family.network == "tcp4" {
 				family.address = "0.0.0.0"
 			} else {
@@ -77,7 +77,7 @@ func StartResolved(c config.Capture, _ string, resolver *net.Resolver, upstreams
 
 func Dialer(c config.Capture, keepAlive ...config.TCPKeepAlive) net.Dialer {
 	var dialer net.Dialer
-	if c.Mode == "windivert" && c.Scope == "global" {
+	if c.Mode == "windivert" && (c.Scope == "global" || c.Scope == "gateway") {
 		// Resolve upstream hostnames in this process, outside Windows DNS service forwarding.
 		dialer = selfsocket.Dialer(net.Dialer{Resolver: &net.Resolver{PreferGo: true}})
 	}

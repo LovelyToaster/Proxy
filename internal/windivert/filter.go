@@ -8,6 +8,10 @@ import (
 	"proxy.local/m0/internal/config"
 )
 
+func isHostScope(scope string) bool {
+	return scope == "global" || scope == "gateway"
+}
+
 func captureFilter(c config.Capture) string {
 	req, rep := splitCaptureFilters(c)
 	return fmt.Sprintf("(%s) or (%s)", rep, req)
@@ -18,7 +22,8 @@ const (
 	globalPublicIPv6 = "((ipv6.DstAddr >= ::2 and ipv6.DstAddr <= fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff) or (ipv6.DstAddr >= fe00:: and ipv6.DstAddr <= fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff) or (ipv6.DstAddr >= fec0:: and ipv6.DstAddr <= feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff))"
 )
 
-func splitCaptureFilters(c config.Capture) (string, string) {
+func buildTargetAndTransport(c config.Capture) (string, string) {
+	hostScope := isHostScope(c.Scope)
 	var targets []string
 	for _, prefix := range c.CIDRs {
 		field := "ip.DstAddr"
@@ -33,7 +38,7 @@ func splitCaptureFilters(c config.Capture) (string, string) {
 		targets = append(targets, fmt.Sprintf("(%s >= %s and %s <= %s)", field, prefix.Addr(), field, end))
 	}
 	if len(targets) == 0 {
-		if c.Scope == "global" {
+		if hostScope {
 			if c.IPv4 {
 				if c.DNSHijack {
 					targets = append(targets, "(ip and (tcp.DstPort == 53 or udp.DstPort == 53 or "+globalPublicIPv4+"))")
@@ -64,7 +69,7 @@ func splitCaptureFilters(c config.Capture) (string, string) {
 			udpPorts = append(udpPorts, fmt.Sprintf("udp.DstPort == %d", port))
 		}
 	}
-	if len(c.Ports) == 0 && (c.Scope == "application" || c.Scope == "global") {
+	if len(c.Ports) == 0 && (c.Scope == "application" || hostScope) {
 		tcpPorts = append(tcpPorts, fmt.Sprintf("(tcp.DstPort != 53 and tcp.DstPort != %d)", c.Port))
 		if c.UDP {
 			udpPorts = append(udpPorts, fmt.Sprintf("(udp.DstPort != 53 and udp.DstPort != %d)", c.Port))
@@ -78,19 +83,79 @@ func splitCaptureFilters(c config.Capture) (string, string) {
 	if len(udpPorts) > 0 {
 		transport += " or (udp and (" + strings.Join(udpPorts, " or ") + "))"
 	}
+	if hostScope {
+		transport += " or ipv6"
+	}
+	return strings.Join(targets, " or "), transport
+}
+
+func splitCaptureFilters(c config.Capture) (string, string) {
+	targetsExpr, transportExpr := buildTargetAndTransport(c)
 	direction := "outbound and loopback"
 	reply := "loopback and tcp"
-	if c.Scope == "application" || c.Scope == "global" {
+	if c.Scope == "application" || isHostScope(c.Scope) {
 		direction = "outbound and !impostor"
 		reply = "tcp"
 	}
-	if c.Scope == "global" {
-		transport += " or ipv6"
-	}
 	replyFilter := fmt.Sprintf("%s and %s and tcp.SrcPort == %d", direction, reply, c.Port)
 	requestFilter := fmt.Sprintf("%s and (!tcp or tcp.SrcPort != %d) and (%s) and (fragment or %s)",
-		direction, c.Port, strings.Join(targets, " or "), transport)
+		direction, c.Port, targetsExpr, transportExpr)
 	return requestFilter, replyFilter
+}
+
+func appendInterfaceFilter(filter string, ifIdxs []uint32) string {
+	if len(ifIdxs) == 0 {
+		return filter
+	}
+	clauses := make([]string, 0, len(ifIdxs))
+	for _, idx := range ifIdxs {
+		clauses = append(clauses, fmt.Sprintf("ifIdx == %d", idx))
+	}
+	return filter + " and (" + strings.Join(clauses, " or ") + ")"
+}
+
+func forwardCaptureFilter(c config.Capture, ifIdxs []uint32) string {
+	targetsExpr, transportExpr := buildTargetAndTransport(c)
+	filter := fmt.Sprintf("!impostor and (%s) and (fragment or %s)", targetsExpr, transportExpr)
+	return appendInterfaceFilter(filter, ifIdxs)
+}
+
+func inboundDNSFilter(c config.Capture, ifIdxs []uint32) string {
+	if c.Scope != "gateway" || !c.DNSHijack {
+		return ""
+	}
+	var families []string
+	if c.IPv4 {
+		families = append(families, "ip")
+	}
+	if c.IPv6 {
+		families = append(families, "ipv6")
+	}
+	if len(families) == 0 {
+		return ""
+	}
+	filter := fmt.Sprintf("inbound and !impostor and !loopback and (%s) and (tcp.DstPort == 53 or udp.DstPort == 53)",
+		strings.Join(families, " or "))
+	return appendInterfaceFilter(filter, ifIdxs)
+}
+
+func loopbackInjectAddress(ipv6 bool, loopbackIfIdx uint32) [10]uint64 {
+	var addr [10]uint64
+	addr[1] = (1 << 17) | (1 << 18) // Outbound | Loopback
+	if ipv6 {
+		addr[1] |= 1 << 20
+	}
+	addr[2] = uint64(loopbackIfIdx)
+	return addr
+}
+
+func externalReplyAddress(ipv6 bool) [10]uint64 {
+	var addr [10]uint64
+	addr[1] = (1 << 17) | (1 << 19) // Outbound | Impostor
+	if ipv6 {
+		addr[1] |= 1 << 20
+	}
+	return addr
 }
 
 // Preserve the original interface, using the inbound path for non-local peers.

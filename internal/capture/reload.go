@@ -9,7 +9,7 @@ import (
 
 func ValidateUpstreamReload(c config.Capture, before, after map[string]config.Outbound) error {
 	hostLinux := (c.Scope == "global" || c.Scope == "gateway") && (c.Mode == "local" || c.Mode == "gateway")
-	hostWindows := c.Scope == "global" && c.Mode == "windivert"
+	hostWindows := (c.Scope == "global" || c.Scope == "gateway") && c.Mode == "windivert"
 	if !hostLinux && !hostWindows {
 		return nil
 	}

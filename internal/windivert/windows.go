@@ -15,11 +15,12 @@ import (
 )
 
 const (
-	layerNetwork  = 0
-	layerReflect  = 4
-	flagSniff     = 1
-	flagRecvOnly  = 4
-	flagNoInstall = 16
+	layerNetwork        = 0
+	layerNetworkForward = 1
+	layerReflect        = 4
+	flagSniff           = 1
+	flagRecvOnly        = 4
+	flagNoInstall       = 16
 )
 
 type library struct {

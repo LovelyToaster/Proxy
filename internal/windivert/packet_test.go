@@ -81,6 +81,30 @@ func TestApplicationFilterAndReturnDirection(t *testing.T) {
 	if returnAddress(address) != address {
 		t.Fatal("loopback direction changed")
 	}
+
+	gw := config.Capture{Mode: "windivert", Scope: "gateway", IPv4: true, IPv6: true, Port: 15090, UDP: true, DNSHijack: true}
+	fwd := forwardCaptureFilter(gw, []uint32{12, 15})
+	if strings.Contains(fwd, "outbound") || strings.Contains(fwd, "inbound") || !strings.Contains(fwd, "!impostor") ||
+		!strings.Contains(fwd, "ifIdx == 12 or ifIdx == 15") || !strings.Contains(fwd, "udp.DstPort == 53") {
+		t.Fatalf("unexpected forward filter: %s", fwd)
+	}
+	inDNS := inboundDNSFilter(gw, []uint32{12})
+	if !strings.Contains(inDNS, "inbound and !impostor and !loopback") || !strings.Contains(inDNS, "tcp.DstPort == 53 or udp.DstPort == 53") ||
+		!strings.Contains(inDNS, "ifIdx == 12") {
+		t.Fatalf("unexpected inbound DNS filter: %s", inDNS)
+	}
+	gw.DNSHijack = false
+	if got := inboundDNSFilter(gw, nil); got != "" {
+		t.Fatalf("expected empty inbound DNS filter when hijack disabled, got %s", got)
+	}
+	loopAddr := loopbackInjectAddress(true, 1)
+	if loopAddr[1] != ((1<<17)|(1<<18)|(1<<20)) || loopAddr[2] != 1 {
+		t.Fatalf("unexpected loopbackInjectAddress: %#v", loopAddr)
+	}
+	extAddr := externalReplyAddress(true)
+	if extAddr[1] != ((1<<17)|(1<<19)|(1<<20)) || extAddr[2] != 0 {
+		t.Fatalf("unexpected externalReplyAddress: %#v", extAddr)
+	}
 }
 
 func BenchmarkParseAndRewrite(b *testing.B) {

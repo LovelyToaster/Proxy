@@ -28,6 +28,7 @@ type tcpFlow struct {
 	seen        atomic.Int64
 	sequence    uint32
 	address     [10]uint64
+	external    bool
 }
 
 func (f *tcpFlow) touch(nowUnixNano int64) {
@@ -44,6 +45,7 @@ type udpFlow struct {
 	template   []byte
 	address    [10]uint64
 	seen       time.Time
+	external   bool
 }
 type datagram struct {
 	buf          *[]byte
@@ -64,6 +66,9 @@ type Capture struct {
 	lib                *library
 	handle             uintptr
 	replyHandle        uintptr
+	forwardHandle      uintptr
+	inboundDNSHandle   uintptr
+	loopbackIfIdx      uint32
 	config             config.Capture
 	mu                 sync.RWMutex
 	io                 sync.RWMutex
@@ -75,6 +80,9 @@ type Capture struct {
 	packets            chan datagram
 	done               chan struct{}
 	replyDone          chan struct{}
+	forwardDone        chan struct{}
+	inboundDNSDone     chan struct{}
+	producersWG        sync.WaitGroup
 	stop, reaped       chan struct{}
 	closing            atomic.Bool
 	drops              atomic.Uint64
@@ -109,7 +117,7 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 	exclusions := append([]string(nil), c.ExcludeApplications...)
 	var endpoints []upstreamEndpoint
 	limit := 256
-	if c.Scope == "global" {
+	if isHostScope(c.Scope) {
 		limit = 4096
 		if len(upstreamSets) > 0 {
 			discovered, err := upstreamExclusions(upstreamSets[0], resolver)
@@ -119,7 +127,7 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 			endpoints = discovered
 		}
 	}
-	if c.Scope != "global" {
+	if c.Scope != "global" && c.Scope != "gateway" {
 		app, err := os.Stat(c.WindowsApplication)
 		if err != nil {
 			return nil, err
@@ -136,31 +144,81 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 			return nil, errors.New("windows_application must be a separate regular executable")
 		}
 	}
+	var ifIdxs []uint32
+	var loopbackIfIdx uint32
+	if c.Scope == "gateway" {
+		var err error
+		ifIdxs, err = resolveInterfaceIndexes(c.Interfaces)
+		if err != nil {
+			return nil, err
+		}
+		loopbackIfIdx = findLoopbackInterfaceIndex()
+	}
 	lib, _, err := load()
 	if err != nil {
 		return nil, err
 	}
+	closeHandles := func(handles ...uintptr) {
+		for _, h := range handles {
+			if h != 0 {
+				lib.closeHandle(h)
+			}
+		}
+		lib.dll.Release()
+	}
 	reqFilter, repFilter := splitCaptureFilters(c)
 	handle, err := lib.openHandle(reqFilter, layerNetwork, 0)
 	if err != nil {
-		lib.dll.Release()
+		closeHandles()
 		return nil, err
 	}
 	replyHandle, err := lib.openHandle(repFilter, layerNetwork, 0)
 	if err != nil {
-		lib.closeHandle(handle)
-		lib.dll.Release()
+		closeHandles(handle)
 		return nil, err
+	}
+	var forwardHandle, inboundDNSHandle uintptr
+	if c.Scope == "gateway" {
+		forwardHandle, err = lib.openHandle(forwardCaptureFilter(c, ifIdxs), layerNetworkForward, 0)
+		if err != nil {
+			closeHandles(handle, replyHandle)
+			return nil, err
+		}
+		lib.tuneHandle(forwardHandle)
+		if inFilter := inboundDNSFilter(c, ifIdxs); inFilter != "" {
+			inboundDNSHandle, err = lib.openHandle(inFilter, layerNetwork, 0)
+			if err != nil {
+				closeHandles(handle, replyHandle, forwardHandle)
+				return nil, err
+			}
+			lib.tuneHandle(inboundDNSHandle)
+		}
 	}
 	lib.tuneHandle(handle)
 	lib.tuneHandle(replyHandle)
-	g := &Capture{lib: lib, handle: handle, replyHandle: replyHandle, config: c, tcp: make(map[flowKey]*tcpFlow), reverse: make(map[netip.AddrPort]*tcpFlow),
+	g := &Capture{lib: lib, handle: handle, replyHandle: replyHandle, forwardHandle: forwardHandle, inboundDNSHandle: inboundDNSHandle,
+		loopbackIfIdx: loopbackIfIdx, config: c, tcp: make(map[flowKey]*tcpFlow), reverse: make(map[netip.AddrPort]*tcpFlow),
 		udp: make(map[netip.AddrPort]*udpFlow), tokens: make(map[uint64]*udpFlow), packets: make(chan datagram, 512),
 		done: make(chan struct{}), replyDone: make(chan struct{}), stop: make(chan struct{}), reaped: make(chan struct{})}
 	g.exclusions, g.flowLimit = exclusions, limit
 	g.upstreamEndpoints = endpoints
-	go g.runHandle(g.handle, g.done, true)
-	go g.runHandle(g.replyHandle, g.replyDone, false)
+	g.producersWG.Add(1)
+	go g.runHandle(g.handle, g.done, false, true)
+	go g.runHandle(g.replyHandle, g.replyDone, false, false)
+	if g.forwardHandle != 0 {
+		g.forwardDone = make(chan struct{})
+		g.producersWG.Add(1)
+		go g.runHandle(g.forwardHandle, g.forwardDone, true, true)
+	}
+	if g.inboundDNSHandle != 0 {
+		g.inboundDNSDone = make(chan struct{})
+		g.producersWG.Add(1)
+		go g.runHandle(g.inboundDNSHandle, g.inboundDNSDone, true, true)
+	}
+	go func() {
+		g.producersWG.Wait()
+		close(g.packets)
+	}()
 	go g.reap()
 	return g, nil
 }
@@ -196,8 +254,20 @@ func (g *Capture) Close() error {
 		close(g.stop)
 		g.lib.shutdown.Call(g.handle, 1)
 		g.lib.shutdown.Call(g.replyHandle, 1)
+		if g.forwardHandle != 0 {
+			g.lib.shutdown.Call(g.forwardHandle, 1)
+		}
+		if g.inboundDNSHandle != 0 {
+			g.lib.shutdown.Call(g.inboundDNSHandle, 1)
+		}
 		<-g.done
 		<-g.replyDone
+		if g.forwardDone != nil {
+			<-g.forwardDone
+		}
+		if g.inboundDNSDone != nil {
+			<-g.inboundDNSDone
+		}
 		<-g.reaped
 		for packet := range g.packets {
 			if packet.buf != nil {
@@ -219,7 +289,15 @@ func (g *Capture) Close() error {
 		g.tokens = nil
 		g.mu.Unlock()
 		g.io.Lock()
-		g.closeErr = errors.Join(g.err, g.lib.closeHandle(g.handle), g.lib.closeHandle(g.replyHandle), g.lib.dll.Release())
+		errs := []error{g.err, g.lib.closeHandle(g.handle), g.lib.closeHandle(g.replyHandle)}
+		if g.forwardHandle != 0 {
+			errs = append(errs, g.lib.closeHandle(g.forwardHandle))
+		}
+		if g.inboundDNSHandle != 0 {
+			errs = append(errs, g.lib.closeHandle(g.inboundDNSHandle))
+		}
+		errs = append(errs, g.lib.dll.Release())
+		g.closeErr = errors.Join(errs...)
 		g.io.Unlock()
 	})
 	return g.closeErr
@@ -265,23 +343,29 @@ func isNonFragmentPacket(raw []byte) bool {
 	}
 }
 
-func (g *Capture) runHandle(handle uintptr, done chan struct{}, closePackets bool) {
+func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, producer bool) {
 	defer close(done)
-	if closePackets {
-		defer close(g.packets)
+	if producer {
+		defer g.producersWG.Done()
 	}
 	data := make([]byte, batchBytes)
 	var addresses [batchMax][10]uint64
 	var storage [batchMax]capturedPacket
-	output := newPacketBatch(g.sendBatch)
-	emit := func(raw []byte, address *[10]uint64, modified bool) error {
-		if modified {
+	passthrough := newPacketBatch(func(buf []byte, addrs [][10]uint64) error {
+		return g.sendBatchOn(handle, buf, addrs)
+	})
+	injected := passthrough
+	if handle != g.handle {
+		injected = newPacketBatch(g.sendBatch)
+	}
+	emitTo := func(batch *packetBatch, raw []byte, address *[10]uint64, needsCsum bool) error {
+		if needsCsum {
 			ok, _, err := g.lib.checksums.Call(uintptr(unsafe.Pointer(&raw[0])), uintptr(len(raw)), uintptr(unsafe.Pointer(address)), 0)
 			if ok == 0 {
 				return fmt.Errorf("WinDivert checksums: %w", err)
 			}
 		}
-		return output.add(raw, *address)
+		return batch.add(raw, *address)
 	}
 	for {
 		var size uint32
@@ -308,7 +392,7 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, closePackets boo
 		for _, captured := range packets {
 			raw, address := captured.data, captured.address
 			if g.closing.Load() {
-				if err := emit(raw, &address, false); err != nil {
+				if err := emitTo(passthrough, raw, &address, false); err != nil {
 					g.setErr(err)
 					return
 				}
@@ -335,7 +419,7 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, closePackets boo
 			if parseErr != nil && !errors.Is(parseErr, errProtected) && !errors.Is(parseErr, errOtherProtocol) {
 				var unknown unsupportedHeader
 				if errors.As(parseErr, &unknown) {
-					if g.config.Scope == "global" {
+					if isHostScope(g.config.Scope) {
 						counter, _ := g.unknownHeaders.LoadOrStore(byte(unknown), new(atomic.Uint64))
 						count := counter.(*atomic.Uint64).Add(1)
 						if count == 1 || count&(count-1) == 0 {
@@ -349,35 +433,45 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, closePackets boo
 					continue
 				}
 			}
-			modified, consumed := false, false
+			needsCsum, rewritten, consumed := false, false, false
 			if !g.closing.Load() && parseErr == nil {
 				if p.protocol == 6 {
-					modified, consumed = g.redirectTCP(p, &address)
-				} else if g.selected(p) {
-					consumed = g.queueUDP(p, address)
+					needsCsum, rewritten, consumed = g.redirectTCP(p, &address, external)
+				} else if g.selectedPacket(p, external) {
+					consumed = g.queueUDP(p, address, external)
 				}
 			}
 			if consumed {
 				continue
 			}
-			if !modified && len(originals) > 0 {
+			if !rewritten && len(originals) > 0 {
 				for _, original := range originals {
-					if err := emit(original.data, &original.address, false); err != nil {
+					if err := emitTo(passthrough, original.data, &original.address, false); err != nil {
 						g.setErr(err)
 						return
 					}
 				}
 				continue
 			}
-			if err := emit(raw, &address, modified); err != nil {
+			targetBatch := passthrough
+			if rewritten {
+				targetBatch = injected
+			}
+			if err := emitTo(targetBatch, raw, &address, needsCsum); err != nil {
 				g.setErr(err)
 				return
 			}
 		}
 		// Flush even a single packet immediately; do not wait for the next receive.
-		if err := output.flush(); err != nil {
+		if err := passthrough.flush(); err != nil {
 			g.setErr(err)
 			return
+		}
+		if injected != passthrough {
+			if err := injected.flush(); err != nil {
+				g.setErr(err)
+				return
+			}
 		}
 	}
 }
@@ -400,20 +494,24 @@ func loopback(ip netip.Addr) netip.Addr {
 	return netip.IPv6Loopback()
 }
 
-func (g *Capture) redirectTCP(p packet, address *[10]uint64) (bool, bool) {
+func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (bool, bool, bool) {
 	if p.source.Port() == g.config.Port {
 		g.mu.RLock()
 		flow := g.reverse[p.target]
 		if flow == nil {
 			g.mu.RUnlock()
-			return false, false
+			return false, false, false
 		}
-		target, source, addr := flow.key.target, flow.key.source, flow.address
+		target, source, addr, isExternal := flow.key.target, flow.key.source, flow.address, flow.external
 		g.mu.RUnlock()
 		flow.touch(time.Now().UnixNano())
 		needsCsum := !p.rewriteTCPIncremental(target, source)
-		*address = returnAddress(addr)
-		return needsCsum, false
+		if isExternal {
+			*address = externalReplyAddress(source.Addr().Is6())
+		} else {
+			*address = returnAddress(addr)
+		}
+		return needsCsum, true, false
 	}
 	key := flowKey{p.source, p.target}
 	syn := p.data[p.offset+13]&0x12 == 0x02
@@ -422,26 +520,28 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64) (bool, bool) {
 	g.mu.RLock()
 	flow := g.tcp[key]
 	if flow != nil && !(syn && flow.sequence != sequence) {
-		alias, addr := flow.alias, flow.address
+		alias, addr, isExternal := flow.alias, flow.address, flow.external
 		g.mu.RUnlock()
 		flow.touch(time.Now().UnixNano())
 		local := loopback(p.target.Addr())
-		if addr[1]&(1<<18) == 0 {
+		if isExternal {
+			*address = loopbackInjectAddress(p.target.Addr().Is6(), g.loopbackIfIdx)
+		} else if addr[1]&(1<<18) == 0 {
 			local = key.source.Addr()
 			*address = returnAddress(addr)
 		}
 		needsCsum := !p.rewriteTCPIncremental(alias, netip.AddrPortFrom(local, g.config.Port))
-		return needsCsum, false
+		return needsCsum, true, false
 	}
 	g.mu.RUnlock()
 
 	// Established flows already have an ownership decision. Never enumerate the
 	// system connection table for their data/ACK packets or unrelated old flows.
 	if flow == nil && !syn {
-		return false, false
+		return false, false, false
 	}
-	if !g.selected(p) {
-		return false, false
+	if !g.selectedPacket(p, external) {
+		return false, false, false
 	}
 
 	g.mu.Lock()
@@ -456,42 +556,48 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64) (bool, bool) {
 	if flow == nil {
 		if !syn {
 			// A connection established before capture started keeps its original route.
-			return false, false
+			return false, false, false
 		}
 		if len(g.tcp) >= g.flowLimit {
-			return false, g.config.Scope == "application" || g.config.Scope == "global"
+			return false, false, g.config.Scope == "application" || isHostScope(g.config.Scope)
 		}
 		network := "tcp4"
 		if p.source.Addr().Is6() {
 			network = "tcp6"
 		}
 		local := loopback(p.source.Addr())
-		if address[1]&(1<<18) == 0 {
+		if !external && address[1]&(1<<18) == 0 {
 			local = p.source.Addr()
 		}
 		reservation, err := net.ListenTCP(network, net.TCPAddrFromAddrPort(netip.AddrPortFrom(local, 0)))
 		if err != nil {
-			return false, g.config.Scope == "application" || g.config.Scope == "global"
+			return false, false, g.config.Scope == "application" || isHostScope(g.config.Scope)
 		}
 		alias := reservation.Addr().(*net.TCPAddr).AddrPort()
-		if address[1]&(1<<18) == 0 {
+		if !external && address[1]&(1<<18) == 0 {
 			alias = netip.AddrPortFrom(p.target.Addr(), alias.Port())
 		}
-		flow = &tcpFlow{key: key, alias: alias, reservation: reservation, sequence: sequence, address: *address}
+		flow = &tcpFlow{key: key, alias: alias, reservation: reservation, sequence: sequence, address: *address, external: external}
 		flow.seen.Store(time.Now().UnixNano())
 		g.tcp[key], g.reverse[alias] = flow, flow
 	}
 	flow.touch(time.Now().UnixNano())
 	local := loopback(p.target.Addr())
-	if flow.address[1]&(1<<18) == 0 {
+	if flow.external {
+		*address = loopbackInjectAddress(p.target.Addr().Is6(), g.loopbackIfIdx)
+	} else if flow.address[1]&(1<<18) == 0 {
 		local = flow.key.source.Addr()
 		*address = returnAddress(flow.address)
 	}
 	needsCsum := !p.rewriteTCPIncremental(flow.alias, netip.AddrPortFrom(local, g.config.Port))
-	return needsCsum, false
+	return needsCsum, true, false
 }
 
 func (g *Capture) selected(p packet) bool {
+	return g.selectedPacket(p, false)
+}
+
+func (g *Capture) selectedPacket(p packet, external bool) bool {
 	dns := g.config.DNSHijack && p.target.Port() == 53
 	usable := usableTarget(p.target.Addr())
 	if dns && p.target.Addr().IsLinkLocalUnicast() {
@@ -500,12 +606,15 @@ func (g *Capture) selected(p packet) bool {
 	if !usable {
 		return false
 	}
-	if g.config.Scope != "global" {
+	if !isHostScope(g.config.Scope) {
 		return ownedBy(p, g.config.WindowsApplication)
 	}
 	// Preserve local services and LAN connections; DNS 53 still goes through the DNS engine.
 	if p.target.Port() != 53 && (p.target.Addr().IsPrivate() || p.target.Addr().IsLoopback()) {
 		return false
+	}
+	if external {
+		return true
 	}
 	if selfsocket.Owns(p.source, p.protocol) {
 		return false
@@ -589,7 +698,7 @@ func tokenPeer(cookie uint64) netip.AddrPort {
 	return netip.AddrPortFrom(netip.AddrFrom16(addr), 1)
 }
 
-func (g *Capture) queueUDP(p packet, address [10]uint64) bool {
+func (g *Capture) queueUDP(p packet, address [10]uint64, external bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	flow := g.udp[p.source]
@@ -605,6 +714,7 @@ func (g *Capture) queueUDP(p packet, address [10]uint64) bool {
 	flow.seen = time.Now()
 	flow.template = append(flow.template[:0], p.data[:p.payload]...)
 	flow.address = address
+	flow.external = external
 	bufPtr := divertUDPPool.Get().(*[]byte)
 	n := copy(*bufPtr, p.data[p.payload:])
 	select {
@@ -659,6 +769,9 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 	tplPtr := divertUDPPool.Get().(*[]byte)
 	tn := copy(*tplPtr, flow.template)
 	address, source := returnAddress(flow.address), flow.source
+	if flow.external {
+		address = externalReplyAddress(source.Addr().Is6())
+	}
 	if !from.IsValid() {
 		from = flow.lastTarget
 	}
@@ -670,6 +783,34 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 		return err
 	}
 	return g.send(data, &address, true)
+}
+
+func resolveInterfaceIndexes(names []string) ([]uint32, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	idxs := make([]uint32, 0, len(names))
+	for _, name := range names {
+		iface, err := net.InterfaceByName(name)
+		if err != nil {
+			return nil, fmt.Errorf("resolve capture interface %q: %w", name, err)
+		}
+		idxs = append(idxs, uint32(iface.Index))
+	}
+	return idxs, nil
+}
+
+func findLoopbackInterfaceIndex() uint32 {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return 0
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 && iface.Index > 0 {
+			return uint32(iface.Index)
+		}
+	}
+	return 0
 }
 
 func usableTarget(ip netip.Addr) bool {

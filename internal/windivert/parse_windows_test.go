@@ -90,8 +90,8 @@ func TestEstablishedTCPUsesRecordedDecision(t *testing.T) {
 	binary.BigEndian.PutUint16(data[2:], uint16(len(data)))
 	p := packet{data: data, source: source, target: target, protocol: 6, offset: 20, payload: 40}
 	address := [10]uint64{}
-	modified, consumed := g.redirectTCP(p, &address)
-	if !modified || consumed {
+	modified, rewritten, consumed := g.redirectTCP(p, &address, false)
+	if !modified || !rewritten || consumed {
 		t.Fatal("recorded TCP decision was lost; fixture has no OS endpoint and must not query ownership")
 	}
 	decoded, err := parsePacket(data)
@@ -146,26 +146,38 @@ func TestSplitCaptureFiltersCompileWithOfficialDLL(t *testing.T) {
 	}{
 		{name: "global-no-dns", cfg: config.Capture{Mode: "windivert", Scope: "global", Port: 15090, IPv4: true, IPv6: true, UDP: true}},
 		{name: "global-dns", cfg: config.Capture{Mode: "windivert", Scope: "global", Port: 15090, IPv4: true, IPv6: true, UDP: true, DNSHijack: true}},
+		{name: "gateway-no-dns", cfg: config.Capture{Mode: "windivert", Scope: "gateway", Port: 15090, IPv4: true, IPv6: true, UDP: true}},
+		{name: "gateway-dns", cfg: config.Capture{Mode: "windivert", Scope: "gateway", Port: 15090, IPv4: true, IPv6: true, UDP: true, DNSHijack: true}},
 		{name: "application", cfg: config.Capture{Mode: "windivert", Scope: "application", Port: 15090, IPv4: true, IPv6: true, UDP: true}},
 		{name: "cidrs", cfg: config.Capture{Mode: "windivert", Scope: "global", Port: 15090, IPv4: true, IPv6: true, CIDRs: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/16")}}},
 	}
+	compileFilter := func(name, expr string, layer uintptr) {
+		raw, err := windows.BytePtrFromString(expr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errStr *byte
+		var errPos uint32
+		ok, _, callErr := compile.Call(uintptr(unsafe.Pointer(raw)), layer, 0, 0, uintptr(unsafe.Pointer(&errStr)), uintptr(unsafe.Pointer(&errPos)))
+		runtime.KeepAlive(raw)
+		if ok == 0 {
+			errMsg := ""
+			if errStr != nil {
+				errMsg = windows.BytePtrToString(errStr)
+			}
+			t.Fatalf("%s filter compile failed at token %d (%s / %v): %s", name, errPos, errMsg, callErr, expr)
+		}
+	}
 	for _, tc := range cases {
 		req, rep := splitCaptureFilters(tc.cfg)
-		for _, expr := range []string{req, rep} {
-			raw, err := windows.BytePtrFromString(expr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var errStr *byte
-			var errPos uint32
-			ok, _, callErr := compile.Call(uintptr(unsafe.Pointer(raw)), layerNetwork, 0, 0, uintptr(unsafe.Pointer(&errStr)), uintptr(unsafe.Pointer(&errPos)))
-			runtime.KeepAlive(raw)
-			if ok == 0 {
-				errMsg := ""
-				if errStr != nil {
-					errMsg = windows.BytePtrToString(errStr)
-				}
-				t.Fatalf("%s filter compile failed at token %d (%s / %v): %s", tc.name, errPos, errMsg, callErr, expr)
+		compileFilter(tc.name+"-req", req, layerNetwork)
+		compileFilter(tc.name+"-rep", rep, layerNetwork)
+		if tc.cfg.Scope == "gateway" {
+			compileFilter(tc.name+"-fwd", forwardCaptureFilter(tc.cfg, nil), layerNetworkForward)
+			compileFilter(tc.name+"-fwd-if", forwardCaptureFilter(tc.cfg, []uint32{7, 11}), layerNetworkForward)
+			if tc.cfg.DNSHijack {
+				compileFilter(tc.name+"-indns", inboundDNSFilter(tc.cfg, nil), layerNetwork)
+				compileFilter(tc.name+"-indns-if", inboundDNSFilter(tc.cfg, []uint32{7}), layerNetwork)
 			}
 		}
 	}

@@ -64,8 +64,27 @@ func TestWinDivertGlobalScope(t *testing.T) {
 	if err := ValidateCapture(c); err != nil {
 		t.Fatal(err)
 	}
-	gw := Capture{Mode: "windivert", Scope: "gateway", IPv4: true, Port: 15090}
-	if ValidateCapture(gw) == nil {
-		t.Fatal("WinDivert accepted gateway scope")
+	gw := Capture{Mode: "windivert", Scope: "gateway", IPv4: true, IPv6: true, Port: 15090, UDP: true, DNSHijack: true}
+	if err := ValidateCapture(gw); err != nil {
+		t.Fatalf("WinDivert rejected gateway scope: %v", err)
+	}
+	gw.Interfaces = []string{"Wi-Fi", "以太网", "vEthernet (WSL)"}
+	if err := ValidateCapture(gw); err != nil {
+		t.Fatalf("WinDivert rejected valid gateway interfaces: %v", err)
+	}
+	for name, bad := range map[string]func(*Capture){
+		"gateway with app":       func(x *Capture) { x.WindowsApplication = `C:\ProxyLab\probe.exe` },
+		"gateway with lo":        func(x *Capture) { x.Interfaces = []string{"lo"} },
+		"gateway with empty if":  func(x *Capture) { x.Interfaces = []string{""} },
+		"gateway with space pad": func(x *Capture) { x.Interfaces = []string{" Wi-Fi "} },
+		"global with interfaces": func(x *Capture) { x.Scope = "global"; x.Interfaces = []string{"Wi-Fi"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := gw
+			bad(&candidate)
+			if ValidateCapture(candidate) == nil {
+				t.Fatal("invalid WinDivert gateway config accepted")
+			}
+		})
 	}
 }

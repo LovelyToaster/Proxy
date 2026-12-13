@@ -16,6 +16,7 @@ func TestUpstreamReloadRequiresRestart(t *testing.T) {
 		{name: "gateway gateway", mode: "gateway", scope: "gateway"},
 		{name: "gateway global", mode: "gateway", scope: "global"},
 		{name: "windivert global", mode: "windivert", scope: "global"},
+		{name: "windivert gateway", mode: "windivert", scope: "gateway"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := config.Capture{Mode: tc.mode, Scope: tc.scope}

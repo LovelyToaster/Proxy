@@ -80,3 +80,21 @@ func TestCheckDNSHijackPortDisabled(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWindowsPortBindingsSharedAccess(t *testing.T) {
+	ics := windowsPortBinding{addr: netip.MustParseAddrPort("192.168.137.1:53"), pid: 4444}
+	other := windowsPortBinding{addr: netip.MustParseAddrPort("0.0.0.0:53"), pid: 5555}
+
+	// Gateway scope exempts SharedAccess PID.
+	if err := validateWindowsPortBindings("gateway", "udp4", 53, []windowsPortBinding{ics}, 4444); err != nil {
+		t.Fatalf("gateway scope rejected SharedAccess ICS binding: %v", err)
+	}
+	// Gateway scope still rejects third-party DNS listener even if SharedAccess is also present.
+	if err := validateWindowsPortBindings("gateway", "udp4", 53, []windowsPortBinding{ics, other}, 4444); err == nil {
+		t.Fatal("gateway scope accepted non-SharedAccess port 53 listener")
+	}
+	// Global scope does not exempt SharedAccess.
+	if err := validateWindowsPortBindings("global", "udp4", 53, []windowsPortBinding{ics}, 4444); err == nil {
+		t.Fatal("global scope unexpectedly exempted SharedAccess")
+	}
+}

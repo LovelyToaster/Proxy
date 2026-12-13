@@ -357,11 +357,11 @@ func (c *Capture) UnmarshalYAML(node *yaml.Node) error {
 func nativeCaptureMode(c Capture, platform string) (string, error) {
 	switch platform {
 	case "windows":
-		if c.Scope == "gateway" {
-			return "", errors.New("gateway capture is currently supported on Linux only")
+		if c.Namespace != "" {
+			return "", errors.New("Linux namespace capture option is unavailable on Windows")
 		}
-		if c.Namespace != "" || len(c.Interfaces) != 0 {
-			return "", errors.New("Linux namespace/interfaces capture options are unavailable on Windows")
+		if len(c.Interfaces) != 0 && c.Scope != "gateway" {
+			return "", errors.New("capture.interfaces is only supported for gateway scope on Windows")
 		}
 		return "windivert", nil
 	case "linux":
@@ -531,15 +531,13 @@ func ValidateCapture(c Capture) error {
 		return nil
 	}
 	if c.Mode == "windivert" {
-		if c.Scope == "gateway" {
-			return errors.New("gateway capture is currently supported on Linux only")
-		}
-		if c.Scope != "global" && !windowsAppPath.MatchString(c.WindowsApplication) {
+		hostScope := c.Scope == "global" || c.Scope == "gateway"
+		if !hostScope && !windowsAppPath.MatchString(c.WindowsApplication) {
 			return errors.New("WinDivert requires an absolute windows_application .exe path")
 		}
-		if c.Scope == "application" || c.Scope == "global" {
-			if c.Scope == "global" && c.WindowsApplication != "" {
-				return errors.New("global capture must omit windows_application")
+		if c.Scope == "application" || hostScope {
+			if hostScope && c.WindowsApplication != "" {
+				return errors.New("global/gateway capture must omit windows_application")
 			}
 			if len(c.ExcludeApplications) > 64 {
 				return errors.New("too many excluded applications")
@@ -549,8 +547,20 @@ func ValidateCapture(c Capture) error {
 					return errors.New("excluded applications require absolute .exe paths")
 				}
 			}
-			if c.Namespace != "" || len(c.Interfaces) != 0 || !c.IPv4 && !c.IPv6 || c.Port < 1024 || len(c.CIDRs) > 128 || len(c.Ports) > 64 {
-				return errors.New("invalid WinDivert application scope")
+			if c.Scope != "gateway" && len(c.Interfaces) != 0 {
+				return errors.New("capture.interfaces is only supported for gateway scope on Windows")
+			}
+			if len(c.Interfaces) > 8 {
+				return errors.New("too many capture interfaces")
+			}
+			for _, name := range c.Interfaces {
+				trimmed := strings.TrimSpace(name)
+				if trimmed == "" || trimmed != name || strings.EqualFold(trimmed, "lo") || strings.ContainsAny(name, "\x00\r\n") || len(name) > 128 {
+					return errors.New("invalid Windows capture interface")
+				}
+			}
+			if c.Namespace != "" || !c.IPv4 && !c.IPv6 || c.Port < 1024 || len(c.CIDRs) > 128 || len(c.Ports) > 64 {
+				return errors.New("invalid WinDivert capture scope")
 			}
 			for _, prefix := range c.CIDRs {
 				if !prefix.IsValid() || prefix != prefix.Masked() || prefix.Addr().Is4In6() ||
@@ -566,7 +576,7 @@ func ValidateCapture(c Capture) error {
 			return nil
 		}
 		if c.Scope != "" && c.Scope != "lab" {
-			return errors.New("WinDivert scope must be lab, application or global")
+			return errors.New("WinDivert scope must be lab, application, global or gateway")
 		}
 		if err := validateWinDivertLab(c); err != nil {
 			return fmt.Errorf("WinDivert scope: %w", err)
