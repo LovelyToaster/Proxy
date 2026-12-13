@@ -1,7 +1,7 @@
 package dnsengine
 
 import (
-	"fmt"
+	"encoding/binary"
 	"math"
 	"time"
 
@@ -33,7 +33,13 @@ type cacheKey struct {
 }
 
 func (k cacheKey) string() string {
-	return fmt.Sprintf("%s:%s:%d:%d", k.policy, k.question.Name, k.question.Qtype, k.flags)
+	// The policy length separates arbitrary policy names from the DNS name.
+	var tag [9]byte
+	binary.BigEndian.PutUint32(tag[:], uint32(len(k.policy)))
+	binary.BigEndian.PutUint16(tag[4:], k.question.Qtype)
+	binary.BigEndian.PutUint16(tag[6:], k.question.Qclass)
+	tag[8] = k.flags
+	return string(tag[:]) + k.policy + k.question.Name
 }
 
 type cacheValue struct {

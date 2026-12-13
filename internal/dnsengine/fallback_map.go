@@ -210,6 +210,7 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 	if !ip.IsValid() || !ip.Is6() {
 		return nil
 	}
+	g := e.current()
 	domain, v4s, domainKnown, hasV4Entry := e.fallbackMap.lookup(ip, time.Now())
 	if !domainKnown {
 		return nil
@@ -220,7 +221,7 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 
 	lookupCtx, cancel := context.WithTimeout(ctx, fallbackLookupWaitLimit)
 	defer cancel()
-	ch := e.fallbackLookupGroup.DoChan(domain, func() (any, error) {
+	ch := g.fallback.DoChan(domain, func() (any, error) {
 		if _, cached, _, ok := e.fallbackMap.lookup(ip, time.Now()); ok {
 			return cached, nil
 		}
@@ -234,7 +235,11 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 		}
 		resolved := extractIPv4Answers(resp.Answer)
 		if len(resolved) == 0 {
-			e.fallbackMap.recordEmptyA(domain, fallbackNegativeATTL, time.Now())
+			e.policyMu.RLock()
+			if e.current() == g {
+				e.fallbackMap.recordEmptyA(domain, fallbackNegativeATTL, time.Now())
+			}
+			e.policyMu.RUnlock()
 		}
 		return resolved, nil
 	})

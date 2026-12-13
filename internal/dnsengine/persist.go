@@ -1,6 +1,7 @@
 package dnsengine
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -30,7 +31,8 @@ type cacheSnapshot struct {
 // savePersist writes the snapshot entries to the given writer with CRC32 checksum.
 func savePersist(w io.Writer, entries []cacheSnapshot) error {
 	crc := crc32.NewIEEE()
-	mw := io.MultiWriter(w, crc)
+	buffer := bufio.NewWriterSize(w, 32<<10)
+	mw := io.MultiWriter(buffer, crc)
 
 	// Header: Magic (4) + Version (2) + Count (4)
 	var header [10]byte
@@ -90,8 +92,10 @@ func savePersist(w io.Writer, entries []cacheSnapshot) error {
 	// Footer: CRC32
 	var footer [4]byte
 	binary.BigEndian.PutUint32(footer[:], crc.Sum32())
-	_, err := w.Write(footer[:])
-	return err
+	if _, err := buffer.Write(footer[:]); err != nil {
+		return err
+	}
+	return buffer.Flush()
 }
 
 // loadPersist reads and validates snapshot entries from the given reader.

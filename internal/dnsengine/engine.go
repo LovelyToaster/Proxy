@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/netip"
@@ -16,7 +17,6 @@ import (
 
 	"github.com/AdguardTeam/dnsproxy/upstream"
 	"github.com/miekg/dns"
-	"golang.org/x/sync/singleflight"
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/geosite"
 	"proxy.local/m0/internal/logging"
@@ -24,7 +24,6 @@ import (
 )
 
 type Engine struct {
-	infrastructure       *infrastructure
 	policyMu             sync.RWMutex
 	listen               []netip.AddrPort
 	upstreams            map[string]upstream.Upstream
@@ -38,9 +37,15 @@ type Engine struct {
 	persistMu            sync.Mutex
 	persistStop          chan struct{}
 	persistDone          chan struct{}
-	refreshGroup         singleflight.Group
-	missGroup            singleflight.Group
-	fallbackLookupGroup  singleflight.Group
+	generation           atomic.Pointer[queryGeneration]
+	refreshMu            sync.Mutex
+	refreshing           map[refreshKey]struct{}
+	retired              sync.WaitGroup
+	closed               bool
+	prepared             bool
+	cachePrefix          string
+	policySource         *infrastructure
+	resolver             *net.Resolver
 	fallbackMap          *fallbackRegistry
 	workers              chan struct{}
 	queries              atomic.Uint64
@@ -138,6 +143,15 @@ type Status struct {
 }
 
 func New(cfg config.DNS, dialer net.Dialer, outboundSets ...map[string]config.Outbound) (*Engine, error) {
+	return buildEngine(false, cfg, dialer, outboundSets...)
+}
+
+// Prepare validates a candidate without owning the active cache file or timer.
+func Prepare(cfg config.DNS, dialer net.Dialer, outbounds map[string]config.Outbound) (*Engine, error) {
+	return buildEngine(true, cfg, dialer, outbounds)
+}
+
+func buildEngine(prepared bool, cfg config.DNS, dialer net.Dialer, outboundSets ...map[string]config.Outbound) (*Engine, error) {
 	if !cfg.Enabled {
 		return nil, nil
 	}
@@ -166,9 +180,19 @@ func New(cfg config.DNS, dialer net.Dialer, outboundSets ...map[string]config.Ou
 		},
 	}
 	cacheInstance := newCacheWithOptions(cacheOpts)
-	if cfg.Cache.Enabled && cfg.Cache.Persist.IsEnabled() && cfg.Cache.Persist.File != "" && entries > 0 {
+	root := &infrastructure{cfg: cfg, matchers: matchers, dialer: dialer}
+	if len(outboundSets) > 0 {
+		root.outbounds = outboundSets[0]
+	}
+	// A prepared engine does not load from disk. Resolve its cache identity
+	// against the active snapshot only when it is actually published.
+	var prefix string
+	if !prepared {
+		prefix = policyPrefix(cfg, root.outbounds)
+	}
+	if !prepared && cfg.Cache.Enabled && cfg.Cache.Persist.IsEnabled() && cfg.Cache.Persist.File != "" && entries > 0 {
 		if loaded, err := loadFromFile(cfg.Cache.Persist.File, time.Now(), cacheOpts.stale); err == nil && len(loaded) > 0 {
-			cacheInstance.restore(loaded, time.Now())
+			cacheInstance.restore(compatibleEntries(loaded, prefix), time.Now())
 		} else if err != nil && !os.IsNotExist(err) {
 			logging.Warnf("DNS cache persistence: load failed: %v", err)
 		}
@@ -177,14 +201,10 @@ func New(cfg config.DNS, dialer net.Dialer, outboundSets ...map[string]config.Ou
 		listen: cfg.Listen, upstreams: make(map[string]upstream.Upstream), rules: cfg.Rules,
 		compiled: compileRules(cfg.Rules, matchers),
 		matchers: matchers, fallback: cfg.Fallback, cache: cacheInstance, fallbackMap: newFallbackRegistry(fallbackMapCapacity), workers: make(chan struct{}, 128),
-		cachePersist: cfg.Cache.Persist,
+		cachePersist: cfg.Cache.Persist, prepared: true, cachePrefix: prefix,
 	}
-	e.startPersistLocked()
-	root := &infrastructure{cfg: cfg, matchers: matchers, dialer: dialer}
-	if len(outboundSets) > 0 {
-		root.outbounds = outboundSets[0]
-	}
-	e.infrastructure = root
+	e.policySource = root
+	e.resolver = root.netResolver()
 	for name := range cfg.Upstreams {
 		if err := root.checkUpstream(name); err != nil {
 			return nil, err
@@ -225,6 +245,10 @@ func New(cfg config.DNS, dialer net.Dialer, outboundSets ...map[string]config.Ou
 		e.bootstrap = append(e.bootstrap, closers...)
 		e.upstreams[name] = resolver
 	}
+	e.prepared = prepared
+	if !prepared {
+		e.startPersistLocked()
+	}
 	return e, nil
 }
 
@@ -232,14 +256,28 @@ func (e *Engine) Close() error {
 	if e == nil {
 		return nil
 	}
-	e.stopPersist()
-	e.savePersist()
+	e.persistMu.Lock()
+	defer e.persistMu.Unlock()
+	e.stopPersistLocked()
 	e.packets.Wait()
+	e.policyMu.Lock()
+	e.closed = true
+	g := e.current()
+	e.policyMu.Unlock()
+	g.live.Wait()
+	e.retired.Wait()
+	if !e.prepared {
+		e.savePersist()
+	}
+	return closeUpstreams(e.upstreams, e.bootstrap)
+}
+
+func closeUpstreams(servers map[string]upstream.Upstream, bootstrap []io.Closer) error {
 	var err error
-	for _, u := range e.upstreams {
+	for _, u := range servers {
 		err = errors.Join(err, u.Close())
 	}
-	return errors.Join(err, closeAll(e.bootstrap))
+	return errors.Join(err, closeAll(bootstrap))
 }
 
 func (e *Engine) Status() Status {
@@ -276,11 +314,26 @@ func (e *Engine) Flush() error {
 	if e == nil {
 		return errors.New("DNS is disabled")
 	}
-	e.policyMu.RLock()
-	defer e.policyMu.RUnlock()
+	e.persistMu.Lock()
+	defer e.persistMu.Unlock()
+	if e.closed {
+		return errors.New("DNS is closed")
+	}
+	e.stopPersistLocked()
+	defer e.startPersistLocked()
+	e.policyMu.Lock()
+	g := e.current()
+	e.generation.Store(&queryGeneration{live: g.live})
 	e.cache.clear()
-	if e.cachePersist.File != "" {
-		_ = os.Remove(e.cachePersist.File)
+	if e.fallbackMap != nil {
+		e.fallbackMap.clear()
+	}
+	file := e.cachePersist.File
+	e.policyMu.Unlock()
+	if file != "" {
+		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("DNS memory cache cleared, disk cache removal failed: %w", err)
+		}
 	}
 	return nil
 }
@@ -291,6 +344,7 @@ func (e *Engine) savePersist() {
 	}
 	e.policyMu.RLock()
 	persist := e.cachePersist
+	prefix := e.cachePrefix
 	c := e.cache
 	e.policyMu.RUnlock()
 
@@ -298,6 +352,9 @@ func (e *Engine) savePersist() {
 		return
 	}
 	snapshots := c.snapshot()
+	for i := range snapshots {
+		snapshots[i].Key.policy = prefix + snapshots[i].Key.policy
+	}
 	if err := saveToFile(persist.File, snapshots); err != nil {
 		logging.Warnf("DNS cache persistence: save failed: %v", err)
 	}
@@ -437,9 +494,14 @@ func (e *Engine) exchangeWithFallback(policy string, up upstream.Upstream, fallb
 }
 
 func (e *Engine) answer(query *dns.Msg) (*dns.Msg, queryOutcome) {
+	g := e.current()
 	resp, outcome := e.answerCore(query)
 	if e.fallbackMap != nil && resp != nil && resp.Rcode == dns.RcodeSuccess && len(query.Question) == 1 {
-		e.fallbackMap.record(query.Question[0].Name, resp.Answer, time.Now())
+		e.policyMu.RLock()
+		if g == e.current() {
+			e.fallbackMap.record(query.Question[0].Name, resp.Answer, time.Now())
+		}
+		e.policyMu.RUnlock()
 	}
 	return resp, outcome
 }
@@ -456,6 +518,13 @@ func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 		return new(dns.Msg).SetRcode(query, dns.RcodeRefused), outcomeUpstream
 	}
 	e.policyMu.RLock()
+	if e.closed {
+		e.policyMu.RUnlock()
+		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure), outcomeFailure
+	}
+	g := e.current()
+	g.live.Add(1)
+	defer g.live.Done()
 	policy := e.policy(question.Name)
 	up := e.upstreams[policy]
 	fallbackName := e.fallback
@@ -478,22 +547,26 @@ func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 		found, state := cache.get(key, query, time.Now())
 		if state == entryFresh {
 			e.hits.Add(1)
-			logging.Debugf("DNS cache hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
+			if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
+				logging.Debugf("DNS cache hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
+			}
 			return found, outcomeFresh
 		}
 		if state == entryStale {
 			e.hits.Add(1)
 			e.staleHits.Add(1)
-			logging.Debugf("DNS stale hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
-			e.refreshAsync(policy, key)
+			if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
+				logging.Debugf("DNS stale hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
+			}
+			e.refreshAsync(g, policy, key, up, fallbackName, fallUp)
 			return found, outcomeStale
 		}
-		v, _, _ := e.missGroup.Do(key.string(), func() (any, error) {
+		v, _, _ := g.miss.Do(key.string(), func() (any, error) {
 			response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, query)
 			if err == nil && response.Rcode != dns.RcodeServerFailure && !fallback {
-				e.recordPutReject(cache.put(key, response, time.Now()))
+				e.putCurrent(g, key, response)
 			}
-			if err == nil {
+			if err == nil && logging.Default.Enabled(context.Background(), slog.LevelDebug) {
 				logging.Debugf("DNS resolved %s type=%s policy=%s fallback=%v rcode=%s", question.Name, dns.TypeToString[question.Qtype], policy, fallback, dns.RcodeToString[response.Rcode])
 			}
 			return missResult{response: response, err: err}, nil
@@ -529,7 +602,9 @@ func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 		logging.Warnf("DNS upstream %s: %v", policy, err)
 		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure), outcomeFailure
 	}
-	logging.Debugf("DNS resolved %s type=%s policy=%s fallback=%v rcode=%s", question.Name, dns.TypeToString[question.Qtype], policy, fallback, dns.RcodeToString[response.Rcode])
+	if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
+		logging.Debugf("DNS resolved %s type=%s policy=%s fallback=%v rcode=%s", question.Name, dns.TypeToString[question.Qtype], policy, fallback, dns.RcodeToString[response.Rcode])
+	}
 	outcome := outcomeUpstream
 	if response.Rcode == dns.RcodeServerFailure {
 		e.failed.Add(1)
@@ -540,8 +615,20 @@ func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 	return response, outcome
 }
 
-func (e *Engine) refreshAsync(policy string, key cacheKey) {
-	e.refreshGroup.DoChan(key.string(), func() (any, error) {
+func (e *Engine) refreshAsync(g *queryGeneration, policy string, key cacheKey, up upstream.Upstream, fallbackName string, fallUp upstream.Upstream) {
+	id := refreshKey{g, key}
+	e.refreshMu.Lock()
+	if _, busy := e.refreshing[id]; busy || len(e.refreshing) >= maxRefresh {
+		e.refreshMu.Unlock()
+		return
+	}
+	if e.refreshing == nil {
+		e.refreshing = make(map[refreshKey]struct{})
+	}
+	e.refreshing[id] = struct{}{}
+	e.refreshMu.Unlock()
+	g.live.Go(func() {
+		defer func() { e.refreshMu.Lock(); delete(e.refreshing, id); e.refreshMu.Unlock() }()
 		req := new(dns.Msg)
 		req.Id = dns.Id()
 		req.SetQuestion(key.question.Name, key.question.Qtype)
@@ -557,42 +644,18 @@ func (e *Engine) refreshAsync(policy string, key cacheKey) {
 			req.Extra = []dns.RR{opt}
 		}
 
-		e.policyMu.RLock()
-		up, ok := e.upstreams[policy]
-		fallbackName := e.fallback
-		var fallUp upstream.Upstream
-		if fallbackName != "" && fallbackName != policy {
-			fallUp = e.upstreams[fallbackName]
+		response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, req)
+		if err == nil && !fallback && response.Rcode != dns.RcodeServerFailure {
+			e.putCurrent(g, key, response)
 		}
-		e.policyMu.RUnlock()
-
-		if !ok || up == nil {
-			return nil, errors.New("upstream unavailable")
-		}
-
-		e.countUpstream(policy)
-		response, err := exchange(up, req)
-		fallback := fallbackName != "" && fallbackName != policy && (err != nil || (response != nil && response.Rcode == dns.RcodeServerFailure))
-		if fallback && fallUp != nil {
-			e.fallbacks.Add(1)
-			e.countUpstream(fallbackName)
-			response, err = exchange(fallUp, req)
-		}
-		if err != nil || response == nil || response.Rcode == dns.RcodeServerFailure {
-			return nil, err
-		}
-
-		response.Id = req.Id
-		response.Question = append(response.Question[:0], req.Question...)
-		if !fallback {
-			e.cache.put(key, response, time.Now())
-		}
-		return nil, nil
 	})
 }
 
 func (e *Engine) countUpstream(name string) {
-	counter, _ := e.upstreamRequests.LoadOrStore(name, new(atomic.Uint64))
+	counter, ok := e.upstreamRequests.Load(name)
+	if !ok {
+		counter, _ = e.upstreamRequests.LoadOrStore(name, new(atomic.Uint64))
+	}
 	counter.(*atomic.Uint64).Add(1)
 }
 
@@ -601,19 +664,45 @@ func (e *Engine) Replace(next *Engine) {
 	next.stopPersist()
 
 	e.persistMu.Lock()
+	if e.closed {
+		e.persistMu.Unlock()
+		next.prepared = true
+		next.Close()
+		return
+	}
+	// persistMu serializes publishers. Compare immutable inputs outside the
+	// query lock, including the effective GeoSite path and outbound credentials.
+	if next.prepared && next.policySource != nil {
+		if samePolicy(e.policySource, next.policySource) {
+			next.cachePrefix = e.cachePrefix
+		} else {
+			next.cachePrefix = policyPrefix(next.policySource.cfg, next.policySource.outbounds)
+		}
+	}
 	e.stopPersistLocked()
 	e.policyMu.Lock()
-	old := &Engine{upstreams: e.upstreams, bootstrap: e.bootstrap}
+	oldGen := e.generation.Swap(nil)
+	oldServers, oldBootstrap := e.upstreams, e.bootstrap
+	if next.cachePrefix != "" && next.cachePrefix == e.cachePrefix {
+		next.cache = e.cache
+	}
+	e.cachePrefix = next.cachePrefix
+	e.policySource = next.policySource
+	e.resolver = next.resolver
 	e.upstreams, e.bootstrap, e.rules, e.compiled, e.matchers, e.fallback, e.cache = next.upstreams, next.bootstrap, next.rules, next.compiled, next.matchers, next.fallback, next.cache
-	e.infrastructure = next.infrastructure
 	e.cachePersist = next.cachePersist
 	if e.fallbackMap != nil {
 		e.fallbackMap.clear()
 	}
 	e.startPersistLocked()
 	e.policyMu.Unlock()
+	// Only engines that served queries can still have callers using the old upstreams.
+	if oldGen == nil {
+		_ = closeUpstreams(oldServers, oldBootstrap)
+	} else {
+		e.retired.Go(func() { oldGen.live.Wait(); _ = closeUpstreams(oldServers, oldBootstrap) })
+	}
 	e.persistMu.Unlock()
-	old.Close()
 }
 
 // Dialer binds internal hostname lookups to an immutable DNS policy snapshot.
@@ -623,7 +712,7 @@ func (e *Engine) Dialer(d net.Dialer) net.Dialer {
 	}
 	e.policyMu.RLock()
 	defer e.policyMu.RUnlock()
-	d.Resolver = e.infrastructure.netResolver()
+	d.Resolver = e.resolver
 	return d
 }
 
