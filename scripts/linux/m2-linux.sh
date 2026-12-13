@@ -60,13 +60,20 @@ EOF
     probe_all
     status=$(control status --json)
     grep -q '"tcp-direct":2' <<<"$status"
-    grep -q '"udp-direct":6' <<<"$status"
+    # One single-target socket and one multi-target socket per IP family.
+    # Full-cone direct forwarding reuses the latter across both destinations.
+    grep -q '"udp-direct":4' <<<"$status"
+    udp_idle() {
+        python3 -c 'import json,sys
+u = json.load(sys.stdin)["udp"]
+sys.exit(0 if u["active"] == u["pending_bytes"] == u["failed"] == u["dropped"] == 0 else 1)' <<<"$status"
+    }
     for _ in {1..40}; do
         status=$(control status --json)
-        if grep -q '"udp":{"active":0' <<<"$status"; then break; fi
+        if udp_idle; then break; fi
         sleep .1
     done
-    grep -q '"udp":{"active":0' <<<"$status"
+    udp_idle
     control stop --json | grep -q '"state":"stopping"'
     wait "$daemon_pid"
     [[ ! -e $runtime/capture.json ]]

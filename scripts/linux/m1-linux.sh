@@ -118,7 +118,7 @@ echo 'M1 local capture, rule reload, stop and bypass OK'
 
 write_config gateway
 gateway ip -4 route add local 203.0.113.30/32 dev lo table 100
-if gateway "$daemon" --config "$config" --runtime "$runtime" >/run/conflict.log 2>&1; then exit 1; fi
+if gateway "$cli" run --config "$config" --runtime "$runtime" >/run/conflict.log 2>&1; then exit 1; fi
 grep -q 'policy route table is occupied' /run/conflict.log
 gateway ip -4 route show table 100 | grep -q '203.0.113.30'
 gateway ip -4 route del local 203.0.113.30/32 dev lo table 100
