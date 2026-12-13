@@ -27,6 +27,9 @@ type Route struct {
 }
 
 type Stats struct {
+	PendingBytes   int64             `json:"pending_bytes"`
+	PendingLimit   int64             `json:"pending_limit"`
+	BudgetDropped  uint64            `json:"budget_dropped"`
 	Active         int               `json:"active"`
 	Dropped        uint64            `json:"dropped"`
 	Failed         uint64            `json:"failed"`
@@ -44,6 +47,7 @@ type UDP struct {
 	directSessions map[directKey]*directAssociation
 	opened         map[string]uint64
 	pendingBytes   atomic.Int64
+	budgetDropped  atomic.Uint64
 	dropped        atomic.Uint64
 	failed         atomic.Uint64
 	workers        sync.WaitGroup
@@ -126,7 +130,11 @@ func (m *UDP) Stats() Stats {
 	for name, n := range m.opened {
 		opened[name] = n
 	}
-	return Stats{Active: len(m.sessions) + len(m.directSessions), Dropped: m.dropped.Load(), Failed: m.failed.Load(), Opened: opened}
+	return Stats{
+		PendingBytes: m.pendingBytes.Load(), PendingLimit: maxPendingBytes,
+		BudgetDropped: m.budgetDropped.Load(), Active: len(m.sessions) + len(m.directSessions),
+		Dropped: m.dropped.Load(), Failed: m.failed.Load(), Opened: opened,
+	}
 }
 
 func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPort, payload []byte) {
@@ -137,69 +145,50 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 		m.failed.Add(1)
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// All producers hold mu. Consumers can only decrease the pending charge.
+	class := sendClass(len(payload))
+	if m.pendingBytes.Load()+int64(class.size) > maxPendingBytes {
+		m.budgetDropped.Add(1)
+		m.dropped.Add(1)
+		return
+	}
+	var packets chan udpPacket
 	if route.Outbound.Type == "direct" {
-		m.submitDirect(directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}, target, route, payload)
-		return
-	}
-
-	key := flow{listener: listener, peer: peer, target: target}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	size := int64(len(payload) + 1)
-	if m.pendingBytes.Add(size) > maxPendingBytes {
-		m.pendingBytes.Add(-size)
-		m.dropped.Add(1)
-		return
-	}
-	session := m.sessions[key]
-	if session == nil {
-		if len(m.sessions)+len(m.directSessions) >= route.Network.MaxUDPSessions {
-			m.pendingBytes.Add(-size)
-			m.dropped.Add(1)
-			return
+		k := directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}
+		a := m.directSessions[k]
+		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
+			a = &directAssociation{packets: make(chan udpPacket, queueSize)}
+			m.directSessions[k] = a
+			// Only the new worker needs a heap-backed copy of the route.
+			initial := route
+			m.workers.Go(func() { m.runDirect(k, a, initial) })
 		}
-		session = &association{packets: make(chan udpPacket, queueSize)}
-		m.sessions[key] = session
-		m.workers.Go(func() { m.run(key, session, route) })
-	}
-	if len(session.packets) >= cap(session.packets) {
-		m.pendingBytes.Add(-size)
-		m.dropped.Add(1)
-		return
-	}
-	bufPtr := udpBufPool.Get().(*[]byte)
-	n := copy(*bufPtr, payload)
-	session.packets <- udpPacket{buf: bufPtr, data: (*bufPtr)[:n]}
-}
-
-func (m *UDP) submitDirect(key directKey, target netip.AddrPort, route Route, payload []byte) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	size := int64(len(payload) + 1)
-	if m.pendingBytes.Add(size) > maxPendingBytes {
-		m.pendingBytes.Add(-size)
-		m.dropped.Add(1)
-		return
-	}
-	session := m.directSessions[key]
-	if session == nil {
-		if len(m.sessions)+len(m.directSessions) >= route.Network.MaxUDPSessions {
-			m.pendingBytes.Add(-size)
-			m.dropped.Add(1)
-			return
+		if a != nil {
+			packets = a.packets
 		}
-		session = &directAssociation{packets: make(chan udpPacket, queueSize)}
-		m.directSessions[key] = session
-		m.workers.Go(func() { m.runDirect(key, session, route) })
+	} else {
+		k := flow{listener: listener, peer: peer, target: target}
+		a := m.sessions[k]
+		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
+			a = &association{packets: make(chan udpPacket, queueSize)}
+			m.sessions[k] = a
+			initial := route
+			m.workers.Go(func() { m.run(k, a, initial) })
+		}
+		if a != nil {
+			packets = a.packets
+		}
 	}
-	if len(session.packets) >= cap(session.packets) {
-		m.pendingBytes.Add(-size)
+	if packets == nil || len(packets) == cap(packets) {
 		m.dropped.Add(1)
 		return
 	}
-	bufPtr := udpBufPool.Get().(*[]byte)
-	n := copy(*bufPtr, payload)
-	session.packets <- udpPacket{buf: bufPtr, data: (*bufPtr)[:n], target: target}
+	m.pendingBytes.Add(int64(class.size))
+	buf := class.pool.Get().(*[]byte)
+	n := copy(*buf, payload)
+	packets <- udpPacket{buf: buf, data: (*buf)[:n], target: target}
 }
 
 func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) {
@@ -209,8 +198,7 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 		delete(m.directSessions, key)
 		close(session.packets)
 		for pending := range session.packets {
-			m.pendingBytes.Add(-int64(len(pending.data) + 1))
-			udpBufPool.Put(pending.buf)
+			m.release(pending)
 			m.dropped.Add(1)
 		}
 	}()
@@ -294,8 +282,7 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 			return
 		case packet := <-session.packets:
 			_, err := conn.WriteToUDPAddrPort(packet.data, packet.target)
-			m.pendingBytes.Add(-int64(len(packet.data) + 1))
-			udpBufPool.Put(packet.buf)
+			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
 				if m.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
@@ -315,8 +302,7 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		delete(m.sessions, key)
 		close(session.packets)
 		for pending := range session.packets {
-			m.pendingBytes.Add(-int64(len(pending.data) + 1))
-			udpBufPool.Put(pending.buf)
+			m.release(pending)
 			m.dropped.Add(1)
 		}
 	}()
@@ -379,8 +365,7 @@ func (m *UDP) run(key flow, session *association, route Route) {
 			return
 		case packet := <-session.packets:
 			_, err := conn.Write(packet.data)
-			m.pendingBytes.Add(-int64(len(packet.data) + 1))
-			udpBufPool.Put(packet.buf)
+			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
 				return
