@@ -1,12 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -230,11 +230,14 @@ var (
 )
 
 func Load(path string) (Config, error) {
-	file, err := os.Open(path)
+	data, err := readConfig(path)
 	if err != nil {
 		return Config{}, err
 	}
-	defer file.Close()
+	return decodeConfig(path, data)
+}
+
+func decodeConfig(path string, data []byte) (Config, error) {
 	cfg := Config{
 		Version: 1,
 		Log:     "info",
@@ -256,15 +259,7 @@ func Load(path string) (Config, error) {
 		Geo:     Geo{GeoIP: DataSource{URL: DefaultGeoIPURL}, GeoSite: DataSource{URL: DefaultGeoSiteURL}},
 		Update:  Update{Repo: DefaultUpdateRepo, Channel: DefaultUpdateChannel},
 	}
-	info, err := file.Stat()
-	if err != nil {
-		return Config{}, err
-	}
-	const limit = 1 << 20
-	if !info.Mode().IsRegular() || info.Size() > limit {
-		return Config{}, errors.New("configuration must be a regular file at most 1 MiB")
-	}
-	decoder := yaml.NewDecoder(io.LimitReader(file, limit+1))
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&cfg); err != nil {
 		return Config{}, err

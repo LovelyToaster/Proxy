@@ -51,6 +51,7 @@ type routeSnapshot struct {
 
 type state struct {
 	configPath       string
+	configSnapshot   *config.Snapshot // guarded by updates
 	applyAutostart   func(bool) error
 	runtimeDirectory string
 	mu               sync.Mutex
@@ -79,7 +80,7 @@ func Check(path string) error {
 		return err
 	}
 	defer table.Close()
-	engine, err := dnsengine.New(cfg.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), cfg.Outbounds)
+	engine, err := dnsengine.Prepare(cfg.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), cfg.Outbounds)
 	if err != nil {
 		return err
 	}
@@ -129,10 +130,11 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	if err != nil {
 		return err
 	}
-	cfg, err := config.Load(path)
+	source, err := config.ReadSnapshot(path, nil)
 	if err != nil {
 		return err
 	}
+	cfg := source.Config
 	_, _ = logging.SetConfiguredLevel(cfg.Log)
 	if apply != nil {
 		if err := apply(cfg.Service.Autostart); err != nil {
@@ -153,6 +155,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	state.snap.Store(&routeSnapshot{cfg: cfg, routes: routes, generation: 1})
 	state.runtimeDirectory = directory
 	state.configPath = path
+	state.configSnapshot = source
 	state.applyAutostart = apply
 	state.udp = session.NewUDP(state.resolveUDP)
 	defer state.udp.Close()
@@ -414,7 +417,9 @@ func (s *state) resolveUDP(target netip.AddrPort) (session.Route, error) {
 		name = proxy.UDPFallback
 		proxy = snap.cfg.Outbounds[name]
 	}
-	logging.Debugf("UDP route %s -> %s", target, name)
+	if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
+		logging.Debugf("UDP route %s -> %s", target, name)
+	}
 	return session.Route{Name: name, Outbound: proxy, Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture, snap.cfg.Network.TCPKeepAlive)), Network: snap.cfg.Network}, nil
 }
 
@@ -788,10 +793,17 @@ func (s *state) FlushDNS() error {
 	if s.dns == nil {
 		return errors.New("DNS is disabled")
 	}
-	return s.dns.Flush()
+	if err := s.dns.Flush(); err != nil {
+		return errors.New("内存缓存已清空，磁盘缓存删除失败，请检查文件权限或占用情况")
+	}
+	return nil
 }
 
 func (s *state) Reload() error {
 	_, err := s.reload(s.configPath)
+	var restart restartRequired
+	if err != nil && !errors.As(err, &restart) {
+		return errors.New("重载失败，请执行 proxy config check 检查配置，并查看服务日志")
+	}
 	return err
 }

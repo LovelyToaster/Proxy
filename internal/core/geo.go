@@ -2,7 +2,7 @@ package core
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -15,19 +15,44 @@ import (
 	"proxy.local/m0/internal/routing"
 )
 
+type restartRequired string
+
+func (field restartRequired) Error() string {
+	return fmt.Sprintf("%s 已变更，请执行 proxy restart 使配置生效", string(field))
+}
+
+func restartField(old, next config.Config) restartRequired {
+	switch {
+	case old.Web.Enabled != next.Web.Enabled:
+		return "web.enabled"
+	case old.Web.Enabled && old.Web.Listen != next.Web.Listen:
+		return "web.listen"
+	case old.Service.StatusGroup != next.Service.StatusGroup:
+		return "service.status_group"
+	case !reflect.DeepEqual(old.Capture, next.Capture):
+		return "capture"
+	case !reflect.DeepEqual(old.Listeners, next.Listeners):
+		return "listeners"
+	case old.DNS.Enabled != next.DNS.Enabled:
+		return "dns.enabled"
+	case !reflect.DeepEqual(old.DNS.Listen, next.DNS.Listen):
+		return "dns.listen"
+	case capture.ValidateUpstreamReload(next.Capture, old.Outbounds, next.Outbounds) != nil:
+		return "outbounds（上游地址与防回环规则）"
+	}
+	return ""
+}
+
 func (s *state) reload(path string) (uint64, error) {
 	s.updates.Lock()
 	defer s.updates.Unlock()
-	cfg, err := config.Load(path)
+	source, err := config.ReadSnapshot(path, s.configSnapshot)
 	if err != nil {
 		return 0, err
 	}
-	if cfg.Service.StatusGroup != s.cfg.Service.StatusGroup || !reflect.DeepEqual(cfg.Capture, s.cfg.Capture) || !reflect.DeepEqual(cfg.Listeners, s.cfg.Listeners) ||
-		cfg.DNS.Enabled != s.cfg.DNS.Enabled || !reflect.DeepEqual(cfg.DNS.Listen, s.cfg.DNS.Listen) {
-		return 0, errors.New("capture and listener changes require a restart")
-	}
-	if err := capture.ValidateUpstreamReload(cfg.Capture, s.cfg.Outbounds, cfg.Outbounds); err != nil {
-		return 0, err
+	cfg := source.Config
+	if field := restartField(s.cfg, cfg); field != "" {
+		return 0, field
 	}
 	routes, dns, err := s.prepare(cfg, s.geo)
 	if err != nil {
@@ -41,6 +66,7 @@ func (s *state) reload(path string) (uint64, error) {
 		}
 	}
 	generation := s.publish(cfg, routes, dns, s.geo)
+	s.configSnapshot = source
 	_, _ = logging.SetConfiguredLevel(cfg.Log)
 	logging.Infof("configuration reloaded (generation=%d, log=%s)", generation, cfg.Log)
 	return generation, nil
@@ -52,7 +78,7 @@ func (s *state) prepare(cfg config.Config, manifest geodata.Manifest) (*routing.
 	if err != nil {
 		return nil, nil, err
 	}
-	dns, err := dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), effective.Outbounds)
+	dns, err := dnsengine.Prepare(effective.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), effective.Outbounds)
 	if err != nil {
 		routes.Close()
 		return nil, nil, err
