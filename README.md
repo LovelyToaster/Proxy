@@ -35,7 +35,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 ## 特性
 
-- 流量接管：支持 TCP 与 UDP 双栈捕获（可指定 CIDR 和端口范围），支持 53 端口 DNS 劫持。提供全局模式（`scope: global`，仅接管本机）、Linux 网关模式（`scope: gateway`，同时接管外部转发与本机出站流量）与 Windows 单应用模式（`scope: application`）；全局与网关模式下统一旁路内网/保留地址（含 IPv6 ULA）并豁免非目标 53 端口流量。
+- 流量接管：支持 TCP 与 UDP 双栈捕获（可指定 CIDR 和端口范围），支持 53 端口 DNS 劫持。提供全局模式（`scope: global`，仅接管本机）、网关模式（`scope: gateway`，Linux 与 Windows 均同时接管外部转发与本机出站流量）与 Windows 单应用模式（`scope: application`）；全局与网关模式下统一旁路内网/保留地址（含 IPv6 ULA）并豁免非目标 53 端口流量。
 - 本地上游防回环：Linux 通过 cgroup v2 与 `ss --cgroup` 识别本地 SOCKS5/HTTP 上游服务或 Docker 容器并豁免其出站；Windows 根据监听端点 PID 过滤放行，支持 `exclude_applications` 进程路径白名单。
 - 全局或网关接管使用本机上游时，Proxy 服务可以先于上游启动。上游监听尚不可识别时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并持续检查，流量按系统原有路径传输，可能直出。上游可识别后自动启用接管。运行中上游监听消失时，同样会撤销接管并等待恢复。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
 - 全局或网关接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
@@ -50,7 +50,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 接管链路：
   - 本机出站（OUTPUT）：本地出站流量通过 nftables 打上 `fwmark`，策略路由（路由表 100，默认优先级 11000；若宿主机存在更高优先级的非 `local` 策略路由则自动选取其之前的可用优先级）将流量重定向至回环接口 `lo`。
   - 预路由入站（PREROUTING）：`lo` 上的带标本机出站流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。
-  - 网关模式（`capture.scope: gateway`，示例见 `configs/linux-gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。入站与出站 TCP 连接默认使用 Linux 内核 Keep-Alive 参数（`2h / 75s / 9`）与 `1h` 空闲超时，避免 Go 默认 15 秒探测唤醒局域网移动设备。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
+  - 网关模式（`capture.scope: gateway`，示例见 `configs/gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。入站与出站 TCP 连接默认使用 Linux 内核 Keep-Alive 参数（`2h / 75s / 9`）与 `1h` 空闲超时，避免 Go 默认 15 秒探测唤醒局域网移动设备。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
 - 上游防回环：
   - 本机全局模式以专用非 root 用户 `proxyd` 运行，代理进程自身的 UID 流量直接跳过。
   - 守护进程每 500ms 检查本地 SOCKS5/HTTP 上游所属的 cgroup v2。上游属于独立 systemd 服务或 Docker 容器时，在 OUTPUT 链打标前予以豁免，避免代理与上游之间的转发死锁。
@@ -58,7 +58,8 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 ### Windows 透明接管（WinDivert）
 
-- 报文拦截：使用 WinDivert 驱动（依赖程序目录下的 `WinDivert.dll` 与 `WinDivert64.sys`），拆分收发句柄并在 NETWORK 层捕获重定向 IPv4/IPv6 报文，还原真实客户端源地址后注入系统网络栈。
+- 报文拦截：使用 WinDivert 驱动（依赖程序目录下的 `WinDivert.dll` 与 `WinDivert64.sys`），拆分收发句柄并在 NETWORK 层捕获重定向本机 IPv4/IPv6 报文，还原真实客户端源地址后注入系统网络栈。
+- 网关模式（`capture.scope: gateway`，示例见 `configs/gateway.yaml`）：在保留本机出站透明接管的同时，额外打开 `WINDIVERT_LAYER_NETWORK_FORWARD` 句柄接管外部转发流量（支持可选 `capture.interfaces` 按 Windows 网卡名过滤），并在开启 `dns.hijack` 时通过入站 DNS 53 句柄在 WFP 层优先截获发往热点/网关本机 IP 的 53 端口查询（自动兼容 Windows 移动热点 `SharedAccess`/ICS 服务的 53 端口监听，无需 `bind(:53)`）。局域网单口旁路由需开启系统 IP 转发（移动热点默认已开启）。
 - 分片重组：重组 IPv4/IPv6 分片报文，缓冲区上限 256 组、8 MiB，超时时间 15 秒。
 - 系统 DNS 出口选择：查询 `type: system` 上游时，根据默认路由 metric 与接口 metric 之和选择对应出口网卡的 DNS 服务器，忽略 `fec0` 占位地址。
 
@@ -228,8 +229,8 @@ dns:
 | `network.tcp_keepalive.count` | `9` | 判定断连前的最大未应答探测次数（Linux 内核默认值 `9`，范围 `1`~`100`） |
 | `network.ipv6_fallback` | `true` | 是否为 `direct` TCP 出站启用 IPv6→IPv4 Happy Eyeballs 连接级回退 |
 | `network.ipv6_fallback_delay` | `300ms` | 发起 IPv6 连接后触发同域名 IPv4 竞速拨号的错峰等待时间（开启回退时需大于 `0` 且小于 `connect_timeout`） |
-| `capture.scope` | `off` | 接管范围：`global`（本机全局）、`gateway`（Linux 网关：外部转发+本机出站，Windows 暂不支持）、`application`（仅 Windows）、`lab` 或 `off` |
-| `capture.interfaces` | 空 | 网关模式下可选的外部入口网卡列表（如 `[eth0]`）；`scope: gateway` 下留空则接管所有非 `lo` 网卡 |
+| `capture.scope` | `off` | 接管范围：`global`（本机全局）、`gateway`（双平台网关：外部转发+本机出站）、`application`（仅 Windows）、`lab` 或 `off` |
+| `capture.interfaces` | 空 | 网关模式下可选的外部入口网卡列表（Linux 如 `[eth0]`，Windows 如 `["Wi-Fi"]`）；`scope: gateway` 下留空则接管全部外部/转发流量 |
 | `capture.ipv4` / `ipv6` | `true` / `true` | 是否启用对应协议族的接管 |
 | `capture.port` | `15080` | 内核重定向的目标监听端口 |
 | `capture.udp` | `false` | 是否接管 UDP 流量 |
@@ -376,6 +377,7 @@ dns:
   - `scripts/windows/windivert-smoke-windows.ps1`：驱动加载、抓包与卸载测试。
   - `scripts/windows/windivert-relay-smoke-windows.ps1`：TCP/UDP 重定向与断网恢复测试。
   - `scripts/windows/manual-global-test-windows.ps1`：公网分流与 DNS 缓存测试。
+  - `scripts/windows/gateway-windows.ps1`：Windows 移动热点/网关模式（`scope: gateway`）驱动接管与本机自捕获测试。
   - `scripts/windows/throughput-windows.ps1`：Windows 双栈与 WinDivert 吞吐测速与 CPU/RSS 采集。
 - Linux（在隔离网络命名空间运行，不修改宿主机网络）：
   - `scripts/linux/global-linux.sh`：验证双栈全局接管（含 ULA 旁路）与清理逻辑。
@@ -387,7 +389,7 @@ dns:
 
 - Linux ARM64：已在树莓派 4 上通过原生编译、配置校验、双栈 TPROXY、cgroup 防回环与服务启停测试。
 - Linux amd64：组件编译与单元测试已通过，宿主全局透明接管建议在目标发行版中确认。
-- Windows x64：WinDivert 报文捕获、本地转发及应用分流已测试通过；全局接管建议通过 `scripts/windows/manual-global-test-windows.ps1` 进行实机测试。Windows 网关转发流量接管（`scope: gateway`）尚未实现，配置校验会明确拒绝。
+- Windows x64：WinDivert 报文捕获、本地转发、应用分流、全局接管及移动热点网关模式（`scope: gateway`）已支持；全局接管建议通过 `scripts/windows/manual-global-test-windows.ps1` 实机测试，网关模式建议通过 `scripts/windows/gateway-windows.ps1` 实机测试（局域网单口旁路由模式未单独实机测试）。
 
 ## 开发规范
 
