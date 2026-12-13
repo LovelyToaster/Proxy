@@ -114,7 +114,8 @@ let overviewController = null;
 let hasLoadedOnce = false;
 let lastOverviewData = null;
 let lastOutboundSig = '';
-let lastConnsSig = '';
+let lastOverviewTime = '';
+let reloading = false;
 let lastDNSUpstreamSig = '';
 let lastDNSPieSig = '';
 
@@ -132,26 +133,35 @@ async function fetchOverviewData(force = false) {
   }
 
   overviewInFlight = true;
-  overviewController = new AbortController();
-  const timeoutId = setTimeout(() => {
-    if (overviewController) overviewController.abort();
-  }, 5000);
-
+  const controller = new AbortController();
+  overviewController = controller;
+  const timeoutId = setTimeout(() => controller.abort(), 5000);
+  const warning = document.getElementById('overview-warning');
   try {
-    const res = await fetch('/api/overview', { signal: overviewController.signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const res = await fetch('/api/overview', { signal: controller.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
-    const isFirstLoad = !hasLoadedOnce;
-    hasLoadedOnce = true;
+    if (controller !== overviewController) return;
     hideInitialPieSkeleton();
-    renderOverview(data, isFirstLoad);
+    renderOverview(data, !hasLoadedOnce);
+    hasLoadedOnce = true;
+    lastOverviewTime = new Date().toLocaleTimeString();
+    if (warning) warning.hidden = true;
   } catch (e) {
-    if (e.name !== 'AbortError' && !hasLoadedOnce) {
-      showInitialLoadError();
+    if (controller !== overviewController) return;
+    if (!hasLoadedOnce) showInitialLoadError();
+    if (warning) {
+      warning.textContent = hasLoadedOnce
+        ? '数据已过期，上次更新于 ' + lastOverviewTime + '，正在重试。'
+        : '暂时无法加载数据，正在重试。';
+      warning.hidden = false;
     }
   } finally {
     clearTimeout(timeoutId);
-    overviewInFlight = false;
+    if (controller === overviewController) {
+      overviewInFlight = false;
+      overviewController = null;
+    }
   }
 }
 
@@ -194,6 +204,12 @@ function renderOverview(data, forceRender = false) {
   const udpDropsElem = document.getElementById('metric-udp-drops');
   if (data.udp_stats) {
     if (udpSessionsElem) udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
+    const budget = document.getElementById('udp-budget');
+    if (budget && data.udp_stats.pending_limit) {
+      const u = data.udp_stats;
+      budget.textContent = '发送队列 ' + Math.ceil(u.pending_bytes / 1024) + ' / ' +
+        (u.pending_limit / 1024) + ' KiB，超预算丢包 ' + u.budget_dropped;
+    }
     const drops = (data.udp_stats.dropped || 0) + (data.udp_stats.kernel_dropped || 0) + (data.udp_stats.capture_dropped || 0);
     if (udpDropsElem) udpDropsElem.innerText = `丢包计数 ${drops}`;
   }
@@ -258,24 +274,7 @@ function renderOverview(data, forceRender = false) {
   // 活跃连接列表
   const tableBody = document.getElementById('active-conns-body');
   if (tableBody) {
-    const conns = data.active_conns || [];
-    const connsSig = JSON.stringify(conns);
-    if (forceRender || connsSig !== lastConnsSig) {
-      lastConnsSig = connsSig;
-      if (conns.length === 0) {
-        tableBody.innerHTML = '<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 16px 0;">当前暂无活跃连接</td></tr>';
-      } else {
-        tableBody.innerHTML = conns.map(c => `
-          <tr>
-            <td class="col-id">${c.id}</td>
-            <td class="col-addr" title="${escapeHtml(c.source)}"><span class="cell-text">${escapeHtml(c.source)}</span></td>
-            <td class="col-addr" title="${escapeHtml(c.destination)}"><span class="cell-text">${escapeHtml(c.destination)}</span></td>
-            <td class="col-outbound"><span style="color: var(--primary); font-weight: 500;">${escapeHtml(c.outbound)}</span></td>
-            <td class="col-duration">${escapeHtml(formatDuration(c.duration))}</td>
-          </tr>
-        `).join('');
-      }
-    }
+    renderConnections(tableBody, data.active_conns || []);
   }
 
   // DNS 上游分流统计（按数量降序排列）
@@ -323,6 +322,49 @@ function renderOverview(data, forceRender = false) {
 
   // DNS 查询分布饼状图
   renderDNSPieChart(data.dns_stats, forceRender);
+}
+
+// Connections are sorted by ID. Retain existing nodes when only duration changes.
+function renderConnections(body, conns) {
+  if (!conns.length) {
+    if (!body.querySelector('.empty-connections')) {
+      body.innerHTML = '<tr class="empty-connections"><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px">当前暂无活跃连接</td></tr>';
+    }
+    return;
+  }
+  let row = body.firstElementChild;
+  for (const conn of conns) {
+    while (row && (!row.connection || row.connection.id < conn.id)) {
+      const next = row.nextElementSibling;
+      row.remove();
+      row = next;
+    }
+    if (!row || row.connection.id !== conn.id) {
+      const created = document.createElement('tr');
+      created.innerHTML = '<td class="col-id"></td><td class="col-addr"><span class="cell-text"></span></td>' +
+        '<td class="col-addr"><span class="cell-text"></span></td><td class="col-outbound"><span style="color:var(--primary);font-weight:500"></span></td><td class="col-duration"></td>';
+      created.cells[0].textContent = conn.id;
+      body.insertBefore(created, row);
+      row = created;
+    }
+    const last = row.connection;
+    const same = !!last;
+    if (!same || last.source !== conn.source) {
+      row.cells[1].firstChild.textContent = row.cells[1].title = conn.source;
+    }
+    if (!same || last.destination !== conn.destination) {
+      row.cells[2].firstChild.textContent = row.cells[2].title = conn.destination;
+    }
+    if (!same || last.outbound !== conn.outbound) row.cells[3].firstChild.textContent = conn.outbound;
+    if (!same || last.duration !== conn.duration) row.cells[4].textContent = formatDuration(conn.duration);
+    row.connection = { ...conn };
+    row = row.nextElementSibling;
+  }
+  while (row) {
+    const next = row.nextElementSibling;
+    row.remove();
+    row = next;
+  }
 }
 
 function formatLatencyMs(ms, count) {
@@ -439,9 +481,9 @@ async function flushDNS() {
     const res = await fetch('/api/dns/flush', { method: 'POST' });
     if (res.ok) {
       alert('DNS 缓存已成功清空');
-      fetchOverviewData();
+      fetchOverviewData(true);
     } else {
-      alert('清空 DNS 缓存失败');
+      alert((await res.text()).trim() || '清空 DNS 缓存失败');
     }
   } catch (e) {
     alert('请求失败：' + e.message);
@@ -449,17 +491,24 @@ async function flushDNS() {
 }
 
 async function reloadConfig() {
+  if (reloading) return;
+  reloading = true;
+  const button = document.getElementById('reload-button');
+  if (button) button.disabled = true;
   try {
     const res = await fetch('/api/reload', { method: 'POST' });
     if (res.ok) {
       alert('配置重新加载成功');
-      fetchOverviewData();
+      fetchOverviewData(true);
       fetchLogLevel();
     } else {
-      alert('配置重新加载失败');
+      alert((await res.text()).trim() || '配置重新加载失败');
     }
   } catch (e) {
     alert('请求失败：' + e.message);
+  } finally {
+    reloading = false;
+    if (button) button.disabled = false;
   }
 }
 

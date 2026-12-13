@@ -49,13 +49,13 @@
       </div>
 
       <div class="top-header-actions">
-        <button class="action-btn" onclick="fetchOverviewData()" title="刷新数据">
+        <button class="action-btn" onclick="fetchOverviewData(true)" title="刷新数据">
           刷新数据
         </button>
         <button class="action-btn" onclick="flushDNS()" title="清空 DNS 缓存">
           清空DNS
         </button>
-        <button class="action-btn" onclick="reloadConfig()" title="重新加载配置文件">
+        <button class="action-btn" id="reload-button" onclick="reloadConfig()" title="重新加载配置文件">
           重载配置
         </button>
       </div>
@@ -66,6 +66,7 @@
 
       <!-- 视图 1：总览 -->
       <section id="view-overview">
+        <p id="overview-warning" role="status" hidden></p>
         <!-- 顶部指标卡片 -->
         <div class="overview-grid">
           <div class="metric-card">
@@ -82,6 +83,7 @@
             <div class="metric-label">UDP 传输统计</div>
             <div id="metric-udp-sessions" class="metric-value"><span class="skeleton skeleton-lg"></span></div>
             <div id="metric-udp-drops" class="metric-sub"><span class="skeleton skeleton-sm"></span></div>
+            <div class="metric-sub" id="udp-budget"></div>
           </div>
           <div class="metric-card">
             <div class="metric-label">DNS 缓存记录</div>
