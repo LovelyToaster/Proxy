@@ -98,4 +98,33 @@ func TestGeoUpdateReplacesAndDeletesOldData(t *testing.T) {
 	if current, err := state.store.Read(); err != nil || current.Current.GeoSite.SHA256 != second.GeoSite || current.Previous != (geodata.Pair{}) {
 		t.Fatalf("current state: %+v %v", current, err)
 	}
+
+	content.Store(makeDAT("scheduled.test"))
+	state.cfg.Geo.Interval = 5 * time.Millisecond
+	autoCtx, stopAuto := context.WithCancel(ctx)
+	autoDone := make(chan struct{})
+	go func() {
+		defer close(autoDone)
+		state.autoGeo(autoCtx)
+	}()
+	defer func() {
+		stopAuto()
+		<-autoDone
+	}()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		got := state.geoStatus()
+		if got.Generation > second.Generation {
+			if got.Generation != second.Generation+1 || got.GeoSite == second.GeoSite {
+				t.Fatalf("unexpected scheduled update: %+v", got)
+			}
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("scheduled GeoSite update did not publish")
+		case <-poll.C:
+		}
+	}
 }

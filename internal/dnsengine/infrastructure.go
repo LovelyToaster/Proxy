@@ -23,6 +23,7 @@ type infrastructure struct {
 	cfg       config.DNS
 	outbounds map[string]config.Outbound
 	matchers  map[string]*geosite.Matcher
+	geoSiteID string
 	dialer    net.Dialer
 	path      []string
 }
@@ -178,13 +179,26 @@ func upstreamHost(item config.DNSUpstream) string {
 }
 
 func (r *infrastructure) checkName(host string) error {
-	if host == "" {
-		return nil
-	}
-	if _, err := netip.ParseAddr(host); err == nil {
+	if !needsDNS(host) {
 		return nil
 	}
 	return r.checkUpstream(r.policy(host))
+}
+
+func needsDNS(host string) bool {
+	if host == "" {
+		return false
+	}
+	_, err := netip.ParseAddr(host)
+	return err != nil
+}
+
+func (r *infrastructure) upstreamHosts(item config.DNSUpstream) [2]string {
+	var proxyHost string
+	if item.Outbound != "" {
+		proxyHost, _, _ = net.SplitHostPort(r.outbounds[item.Outbound].Address)
+	}
+	return [2]string{upstreamHost(item), proxyHost}
 }
 
 func (r *infrastructure) checkUpstream(name string) error {
@@ -196,13 +210,9 @@ func (r *infrastructure) checkUpstream(name string) error {
 	if !ok {
 		return fmt.Errorf("unknown DNS policy %q", name)
 	}
-	if err := next.checkName(upstreamHost(item)); err != nil {
-		return err
-	}
-	if item.Outbound != "" {
-		host, _, err := net.SplitHostPort(r.outbounds[item.Outbound].Address)
-		if err == nil {
-			return next.checkName(host)
+	for _, host := range r.upstreamHosts(item) {
+		if err := next.checkName(host); err != nil {
+			return err
 		}
 	}
 	return nil

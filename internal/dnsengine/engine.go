@@ -161,7 +161,7 @@ func buildEngine(prepared bool, cfg config.DNS, dialer net.Dialer, outboundSets 
 			categories = append(categories, rule.GeoSite)
 		}
 	}
-	matchers, err := geosite.Load(cfg.GeoSiteFile, categories)
+	matchers, geoSiteID, err := geosite.Load(cfg.GeoSiteFile, categories)
 	if err != nil {
 		return nil, err
 	}
@@ -180,19 +180,19 @@ func buildEngine(prepared bool, cfg config.DNS, dialer net.Dialer, outboundSets 
 		},
 	}
 	cacheInstance := newCacheWithOptions(cacheOpts)
-	root := &infrastructure{cfg: cfg, matchers: matchers, dialer: dialer}
+	root := &infrastructure{cfg: cfg, matchers: matchers, geoSiteID: geoSiteID, dialer: dialer}
 	if len(outboundSets) > 0 {
 		root.outbounds = outboundSets[0]
 	}
 	// A prepared engine does not load from disk. Resolve its cache identity
 	// against the active snapshot only when it is actually published.
-	var prefix string
+	var prefix, legacyPrefix string
 	if !prepared {
-		prefix = policyPrefix(cfg, root.outbounds)
+		prefix, legacyPrefix = root.cachePrefixes()
 	}
 	if !prepared && cfg.Cache.Enabled && cfg.Cache.Persist.IsEnabled() && cfg.Cache.Persist.File != "" && entries > 0 {
 		if loaded, err := loadFromFile(cfg.Cache.Persist.File, time.Now(), cacheOpts.stale); err == nil && len(loaded) > 0 {
-			cacheInstance.restore(compatibleEntries(loaded, prefix), time.Now())
+			cacheInstance.restore(compatibleEntries(loaded, prefix, legacyPrefix), time.Now())
 		} else if err != nil && !os.IsNotExist(err) {
 			logging.Warnf("DNS cache persistence: load failed: %v", err)
 		}
@@ -670,20 +670,30 @@ func (e *Engine) Replace(next *Engine) {
 		next.Close()
 		return
 	}
-	// persistMu serializes publishers. Compare immutable inputs outside the
-	// query lock, including the effective GeoSite path and outbound credentials.
+	// Compare immutable policies and cache keys outside the query write lock.
+	sameConfig := samePolicyConfig(e.policySource, next.policySource)
+	sameGeoSite := sameConfig && e.policySource.geoSiteID == next.policySource.geoSiteID
 	if next.prepared && next.policySource != nil {
-		if samePolicy(e.policySource, next.policySource) {
+		if sameGeoSite {
 			next.cachePrefix = e.cachePrefix
 		} else {
-			next.cachePrefix = policyPrefix(next.policySource.cfg, next.policySource.outbounds)
+			next.cachePrefix, _ = next.policySource.cachePrefixes()
 		}
+	}
+	var keep map[cacheKey]struct{}
+	if sameConfig && !sameGeoSite && e.cache.capacity() > 0 {
+		keep = compatibleCacheKeys(e.cache.keys(), e.policySource, next.policySource)
 	}
 	e.stopPersistLocked()
 	e.policyMu.Lock()
 	oldGen := e.generation.Swap(nil)
 	oldServers, oldBootstrap := e.upstreams, e.bootstrap
-	if next.cachePrefix != "" && next.cachePrefix == e.cachePrefix {
+	var kept, removed int
+	switch {
+	case keep != nil:
+		kept, removed = e.cache.retain(keep)
+		next.cache = e.cache
+	case next.cachePrefix != "" && next.cachePrefix == e.cachePrefix:
 		next.cache = e.cache
 	}
 	e.cachePrefix = next.cachePrefix
@@ -696,6 +706,9 @@ func (e *Engine) Replace(next *Engine) {
 	}
 	e.startPersistLocked()
 	e.policyMu.Unlock()
+	if keep != nil {
+		logging.Infof("DNS cache after GeoSite update: kept=%d removed=%d", kept, removed)
+	}
 	// Only engines that served queries can still have callers using the old upstreams.
 	if oldGen == nil {
 		_ = closeUpstreams(oldServers, oldBootstrap)

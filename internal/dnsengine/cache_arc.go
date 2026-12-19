@@ -58,6 +58,35 @@ func (c *arcCache) size() int {
 	return c.t1.Len() + c.t2.Len()
 }
 
+func (c *arcCache) keys() []cacheKey {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keys := make([]cacheKey, 0, len(c.items))
+	for key := range c.items {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (c *arcCache) retain(keys map[cacheKey]struct{}) (kept, removed int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := c.t1.Len() + c.t2.Len()
+	for key, elem := range c.items {
+		if _, keep := keys[key]; keep {
+			continue
+		}
+		loc := elem.Value.(*arcEntry).loc
+		if loc == locB1 || loc == locB2 {
+			c.removeGhost(elem)
+		} else {
+			c.removeCachedElement(elem)
+		}
+	}
+	kept = c.t1.Len() + c.t2.Len()
+	return kept, before - kept
+}
+
 func (c *arcCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()

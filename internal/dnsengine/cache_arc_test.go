@@ -16,6 +16,65 @@ func makeTestMsg(domain string, ttl uint32) *dns.Msg {
 	return msg
 }
 
+func TestCacheRetain(t *testing.T) {
+	for _, algorithm := range []string{"arc", "lru"} {
+		t.Run(algorithm, func(t *testing.T) {
+			const capacity = 4
+			cache := newCacheWithOptions(cacheOptions{algorithm: algorithm, maxEntries: capacity, negativeTTL: 60,
+				stale: staleOptions{enabled: true, staleTTL: time.Hour, serveTTL: 5}})
+			now := time.Now()
+			put := func(name string, stored time.Time, negative bool) cacheKey {
+				t.Helper()
+				q := new(dns.Msg).SetQuestion(name, dns.TypeA)
+				key, _ := makeKey("default", q)
+				msg := makeTestMsg(name, 60)
+				if negative {
+					msg = new(dns.Msg).SetRcode(q, dns.RcodeNameError)
+				}
+				if reason := cache.put(key, msg, stored); reason != rejectNone {
+					t.Fatalf("put %s: %v", name, reason)
+				}
+				return key
+			}
+			put("ghost.test.", now, false)
+			fresh := put("fresh.test.", now.Add(-2*time.Second), false)
+			stale := put("stale.test.", now.Add(-2*time.Minute), false)
+			negative := put("negative.test.", now.Add(-5*time.Second), true)
+			q := new(dns.Msg).SetQuestion(fresh.question.Name, dns.TypeA)
+			cache.get(fresh, q, now)
+			put("discard.test.", now, false)
+			want := map[cacheKey]struct{}{fresh: {}, stale: {}, negative: {}}
+			if kept, removed := cache.retain(want); kept != 3 || removed != 1 {
+				t.Fatalf("kept %d, removed %d; want 3, 1", kept, removed)
+			}
+			if keys := cache.keys(); len(keys) != len(want) {
+				t.Fatalf("unexpected retained keys: %v", keys)
+			}
+			if arc, ok := cache.(*arcCache); ok {
+				assertARCInvariants(t, arc)
+			}
+			for _, entry := range []struct {
+				key   cacheKey
+				state entryState
+				ttl   uint32
+			}{{fresh, entryFresh, 58}, {stale, entryStale, 5}, {negative, entryFresh, 0}} {
+				q := new(dns.Msg).SetQuestion(entry.key.question.Name, dns.TypeA)
+				msg, state := cache.get(entry.key, q, now)
+				if state != entry.state {
+					t.Fatalf("%v: state = %v, want %v", entry.key, state, entry.state)
+				}
+				if entry.ttl > 0 && msg.Answer[0].Header().Ttl != entry.ttl {
+					t.Fatalf("%v: TTL = %v, want %v", entry.key, msg.Answer[0].Header().Ttl, entry.ttl)
+				}
+			}
+			put("refill.test.", now, false)
+			if got := cache.size(); got != capacity {
+				t.Fatalf("cache did not refill: got %d, want %d", got, capacity)
+			}
+		})
+	}
+}
+
 func TestARCBasic(t *testing.T) {
 	cache := newARCCache(3, staleOptions{})
 	now := time.Now()

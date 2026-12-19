@@ -36,7 +36,7 @@ func TestPreparedPolicyReuseAndInvalidation(t *testing.T) {
 		if e.current() == old {
 			t.Fatal("generation not advanced")
 		}
-		if e.cachePrefix != policyPrefix(cfg, nil) {
+		if e.cachePrefix != policyPrefix(cfg, nil, "") {
 			t.Fatal("wrong prefix", addr)
 		}
 		if addr == original && e.cachePrefix != originalID {
@@ -58,14 +58,16 @@ func TestPolicyChecksReferencedOutbound(t *testing.T) {
 			outbounds: map[string]config.Outbound{"proxy": {Type: "socks5", Address: "127.0.0.1:1080", Password: password}}}
 	}
 	base := makePolicy("first", "one.dat")
-	other := makePolicy("first", "one.dat")
+	other := makePolicy("first", "two.dat")
 	other.outbounds["unused"] = config.Outbound{Type: "direct"}
-	if !samePolicy(base, other) {
-		t.Fatal("unused outbound affected identity")
+	basePrefix, _ := base.cachePrefixes()
+	otherPrefix, _ := other.cachePrefixes()
+	if !samePolicyConfig(base, other) || basePrefix != otherPrefix {
+		t.Fatal("unused outbound or GeoSite path affected identity")
 	}
-	for _, changed := range []*infrastructure{makePolicy("next", "one.dat"), makePolicy("first", "two.dat")} {
-		if samePolicy(base, changed) || policyPrefix(base.cfg, base.outbounds) == policyPrefix(changed.cfg, changed.outbounds) {
-			t.Fatal("missed policy change")
-		}
+	changed := makePolicy("next", "one.dat")
+	changedPrefix, _ := changed.cachePrefixes()
+	if samePolicyConfig(base, changed) || basePrefix == changedPrefix {
+		t.Fatal("missed outbound credential change")
 	}
 }

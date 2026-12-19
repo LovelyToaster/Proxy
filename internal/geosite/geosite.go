@@ -1,6 +1,8 @@
 package geosite
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -48,15 +50,20 @@ func (m *Matcher) MatchNormalized(name string) bool {
 func Normalize(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) }
 func normalize(name string) string { return Normalize(name) }
 
-func Load(path string, categories []string) (map[string]*Matcher, error) {
+func Load(path string, categories []string) (map[string]*Matcher, string, error) {
 	if len(categories) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	data, err := readFile(path)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return parse(data, categories)
+	matchers, err := parse(data, categories)
+	if err != nil {
+		return nil, "", err
+	}
+	digest := sha256.Sum256(data)
+	return matchers, hex.EncodeToString(digest[:]), nil
 }
 
 func Validate(path string) error {

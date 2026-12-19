@@ -68,6 +68,8 @@ type dnsCache interface {
 	get(key cacheKey, query *dns.Msg, now time.Time) (*dns.Msg, entryState)
 	put(key cacheKey, response *dns.Msg, now time.Time) putRejectReason
 	clear()
+	keys() []cacheKey
+	retain(keys map[cacheKey]struct{}) (kept, removed int)
 	size() int
 	capacity() int
 	snapshot() []cacheSnapshot

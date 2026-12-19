@@ -36,6 +36,29 @@ func (c *lruCache) size() int {
 	return len(c.items)
 }
 
+func (c *lruCache) keys() []cacheKey {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	keys := make([]cacheKey, 0, len(c.items))
+	for key := range c.items {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func (c *lruCache) retain(keys map[cacheKey]struct{}) (kept, removed int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	before := len(c.items)
+	for key, elem := range c.items {
+		if _, keep := keys[key]; !keep {
+			c.remove(elem)
+		}
+	}
+	kept = len(c.items)
+	return kept, before - kept
+}
+
 func (c *lruCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
