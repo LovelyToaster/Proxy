@@ -15,12 +15,16 @@ import (
 )
 
 type mockProvider struct {
-	overview  OverviewData
-	flushErr  error
-	reloadErr error
-	logsBuf   *logbuffer.Buffer
-	logger    *logging.Logger
+	overview      OverviewData
+	diagnostics   ErrorsData
+	diagnosticErr error
+	flushErr      error
+	reloadErr     error
+	logsBuf       *logbuffer.Buffer
+	logger        *logging.Logger
 }
+
+func (m *mockProvider) Errors() (ErrorsData, error) { return m.diagnostics, m.diagnosticErr }
 
 func (m *mockProvider) Overview() (OverviewData, error) {
 	return m.overview, nil
@@ -90,7 +94,7 @@ func TestWebServer(t *testing.T) {
 		logger:  logging.New(nil, buf),
 	}
 
-	server, err := New("127.0.0.1:0", mock)
+	server, err := New("127.0.0.1:0", mock, time.Now())
 	if err != nil {
 		t.Fatalf("failed to create server: %v", err)
 	}

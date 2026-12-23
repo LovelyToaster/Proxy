@@ -43,9 +43,19 @@ func restartField(old, next config.Config) restartRequired {
 	return ""
 }
 
+func (s *state) stopping() error {
+	if s.lifecycle != nil {
+		return s.lifecycle.Err()
+	}
+	return nil
+}
+
 func (s *state) reload(path string) (uint64, error) {
 	s.updates.Lock()
 	defer s.updates.Unlock()
+	if err := s.stopping(); err != nil {
+		return 0, err
+	}
 	source, err := config.ReadSnapshot(path, s.configSnapshot)
 	if err != nil {
 		return 0, err
@@ -64,6 +74,11 @@ func (s *state) reload(path string) (uint64, error) {
 			dns.Close()
 			return 0, err
 		}
+	}
+	if err := s.stopping(); err != nil {
+		routes.Close()
+		dns.Close()
+		return 0, err
 	}
 	generation := s.publish(cfg, routes, dns, s.geo)
 	s.configSnapshot = source
@@ -126,6 +141,9 @@ func (s *state) geoStatus() geoStatus {
 func (s *state) updateGeo(ctx context.Context) (geoStatus, error) {
 	s.updates.Lock()
 	defer s.updates.Unlock()
+	if err := ctx.Err(); err != nil {
+		return geoStatus{}, err
+	}
 	cfg, before := s.cfg, s.geo
 	next := before
 	defer func() { s.store.Prune(s.geo) }()
@@ -145,6 +163,11 @@ func (s *state) updateGeo(ctx context.Context) (geoStatus, error) {
 	}
 	routes, dns, err := s.prepare(cfg, next)
 	if err != nil {
+		return geoStatus{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		routes.Close()
+		dns.Close()
 		return geoStatus{}, err
 	}
 	if err := s.store.Commit(next); err != nil {

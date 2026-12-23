@@ -50,28 +50,36 @@ type routeSnapshot struct {
 }
 
 type state struct {
-	configPath       string
-	configSnapshot   *config.Snapshot // guarded by updates
-	applyAutostart   func(bool) error
-	runtimeDirectory string
-	mu               sync.Mutex
-	updates          sync.Mutex
-	snap             atomic.Pointer[routeSnapshot]
-	cfg              config.Config
-	routes           *routing.Table
-	generation       uint64
-	nextID           uint64
-	active           map[uint64]connection
-	connected        map[string]uint64
-	udp              *session.UDP
-	kernelUDPDrops   func() (uint64, error)
-	captureUDPDrops  func() (uint64, error)
-	captureStats     func() any
-	captureGuard     atomic.Pointer[capture.Guard]
-	dns              *dnsengine.Engine
-	store            geodata.Store
-	geo              geodata.Manifest
-	geoTimer         chan struct{}
+	configPath        string
+	lifecycle         context.Context
+	startedAt         time.Time
+	tcpRejected       atomic.Uint64
+	tcpRoutingFailed  atomic.Uint64
+	tcpPrepareFailed  atomic.Uint64
+	tcpDialFailed     atomic.Uint64
+	tcpRelayFailed    atomic.Uint64
+	lastRejectWarning time.Time
+	configSnapshot    *config.Snapshot // guarded by updates
+	applyAutostart    func(bool) error
+	runtimeDirectory  string
+	mu                sync.Mutex
+	updates           sync.Mutex
+	snap              atomic.Pointer[routeSnapshot]
+	cfg               config.Config
+	routes            *routing.Table
+	generation        uint64
+	nextID            uint64
+	active            map[uint64]connection
+	connected         map[string]uint64
+	udp               *session.UDP
+	kernelUDPDrops    func() (uint64, error)
+	captureUDPDrops   func() (uint64, error)
+	captureStats      func() any
+	captureGuard      atomic.Pointer[capture.Guard]
+	dns               *dnsengine.Engine
+	store             geodata.Store
+	geo               geodata.Manifest
+	geoTimer          chan struct{}
 }
 
 func Check(path string) error {
@@ -151,7 +159,9 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	if err != nil {
 		return err
 	}
-	state := &state{cfg: cfg, routes: routes, generation: 1, active: make(map[uint64]connection), connected: make(map[string]uint64), store: store, geo: manifest, geoTimer: make(chan struct{}, 1)}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	state := &state{lifecycle: ctx, startedAt: time.Now(), cfg: cfg, routes: routes, generation: 1, active: make(map[uint64]connection), connected: make(map[string]uint64), store: store, geo: manifest, geoTimer: make(chan struct{}, 1)}
 	state.snap.Store(&routeSnapshot{cfg: cfg, routes: routes, generation: 1})
 	state.runtimeDirectory = directory
 	state.configPath = path
@@ -203,7 +213,7 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	var webServer *web.Server
 	if cfg.Web.Enabled && cfg.Web.Listen != "" {
 		var err error
-		webServer, err = web.New(cfg.Web.Listen, state)
+		webServer, err = web.New(cfg.Web.Listen, state, state.startedAt)
 		if err != nil {
 			closeListeners(listeners)
 			closePackets(packets)
@@ -211,11 +221,6 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 			return fmt.Errorf("web dashboard: %w", err)
 		}
 		logging.Infof("web dashboard listening on http://%s", webServer.Addr().String())
-		go func() {
-			if err := webServer.Serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				logging.Errorf("web server error: %v", err)
-			}
-		}()
 		defer webServer.Close()
 	}
 
@@ -251,8 +256,13 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 		state.captureUDPDrops = packet.CaptureDrops
 	}
 
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
+	if webServer != nil {
+		go func() {
+			if err := webServer.Serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logging.Errorf("web server error: %v", err)
+			}
+		}()
+	}
 	geoDone := make(chan struct{})
 	go func() { defer close(geoDone); state.autoGeo(ctx) }()
 	sessions, closeSessions := context.WithCancel(context.Background())
@@ -300,6 +310,9 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 		err = errors.New("capture guard exited unexpectedly")
 	}
 	cancel()
+	if webServer != nil {
+		webServer.Close()
+	}
 	// Remove kernel capture before closing the listeners and draining streams.
 	if guard != nil {
 		err = errors.Join(err, guard.Close())
@@ -318,6 +331,8 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	}
 	ipcWorkers.Wait()
 	<-geoDone
+	state.updates.Lock()
+	state.updates.Unlock()
 	return err
 }
 
@@ -412,15 +427,14 @@ func (s *state) resolveUDP(target netip.AddrPort) (session.Route, error) {
 	if err != nil {
 		return session.Route{}, err
 	}
+	selected := name
 	proxy := snap.cfg.Outbounds[name]
 	if proxy.Type == "http" && proxy.UDPFallback != "" {
 		name = proxy.UDPFallback
 		proxy = snap.cfg.Outbounds[name]
 	}
-	if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
-		logging.Debugf("UDP route %s -> %s", target, name)
-	}
-	return session.Route{Name: name, Outbound: proxy, Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture, snap.cfg.Network.TCPKeepAlive)), Network: snap.cfg.Network}, nil
+	return session.Route{Selected: selected, Generation: snap.generation, Name: name, Outbound: proxy,
+		Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture, snap.cfg.Network.TCPKeepAlive)), Network: snap.cfg.Network}, nil
 }
 
 func closeListeners(listeners []capture.Listener) {
@@ -439,6 +453,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		target, err := listener.Destination(tcp)
 		if err != nil {
 			tcp.Close()
+			s.tcpRoutingFailed.Add(1)
 			logging.Warnf("TCP destination: %v", err)
 			continue
 		}
@@ -456,6 +471,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		}
 		if err != nil {
 			tcp.Close()
+			s.tcpRoutingFailed.Add(1)
 			logging.Warnf("TCP routing: %v", err)
 			continue
 		}
@@ -472,8 +488,17 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 
 		s.mu.Lock()
 		if len(s.active) >= snap.cfg.Network.MaxConnections {
+			s.tcpRejected.Add(1)
+			now := time.Now()
+			warn := now.Sub(s.lastRejectWarning) >= time.Second
+			if warn {
+				s.lastRejectWarning = now
+			}
 			s.mu.Unlock()
 			tcp.Close()
+			if warn {
+				logging.Warnf("TCP connection limit reached (max=%d)", snap.cfg.Network.MaxConnections)
+			}
 			continue
 		}
 		s.nextID++
@@ -494,13 +519,19 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 				var err error
 				dialer, err = listener.PrepareDialer(tcp, dialer)
 				if err != nil {
-					logging.Warnf("TCP redirect records: %v", err)
+					if ctx.Err() == nil {
+						s.tcpPrepareFailed.Add(1)
+						logging.Warnf("TCP redirect records: %v", err)
+					}
 					return
 				}
 			}
 			upstream, dialedTarget, err := s.dialTCPOutbound(ctx, dialer, name, proxy, target, network)
 			if err != nil {
-				logging.Warnf("TCP dial %s via %s: %v", target, name, err)
+				if ctx.Err() == nil {
+					s.tcpDialFailed.Add(1)
+					logging.Warnf("TCP dial %s via %s: %v", target, name, err)
+				}
 				return
 			}
 			if dialedTarget != target {
@@ -513,6 +544,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			s.connected[name]++
 			s.mu.Unlock()
 			if err := stream.Relay(tcp, upstream, network.IdleTimeout); err != nil && ctx.Err() == nil {
+				s.tcpRelayFailed.Add(1)
 				logging.Warnf("TCP relay %s via %s: %v", target, name, err)
 			}
 		})
@@ -566,26 +598,64 @@ func (s *state) dialTCPOutbound(
 }
 
 func (s *state) serveIPC(ctx context.Context, listener net.Listener, path string, stop func(), readOnly bool) {
+	reading := make(chan struct{}, 32)
+	queries := make(chan struct{}, 16)
+	updates := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+	defer workers.Wait()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
 			return
 		}
-		request, err := ipc.Read(conn)
-		var result any
-		if err == nil {
-			if readOnly && !ipc.ReadOnly(request.Command) {
+		select {
+		case reading <- struct{}{}:
+		default:
+			conn.Close()
+			continue
+		}
+		workers.Go(func() {
+			defer conn.Close()
+			readingHeld := true
+			defer func() {
+				if readingHeld {
+					<-reading
+				}
+			}()
+			stopConn := context.AfterFunc(ctx, func() { conn.Close() })
+			defer stopConn()
+			request, err := ipc.Read(conn)
+			if err == nil && readOnly && !ipc.ReadOnly(request.Command) {
 				err = errors.New("command requires the private management endpoint")
-			} else {
-				result, err = s.handle(ctx, request.Command, path)
 			}
-		}
-		ipc.Send(conn, result, err)
-		conn.Close()
-		if request.Command == "stop" && err == nil {
-			stop()
-			return
-		}
+			if err != nil {
+				ipc.Send(conn, nil, err)
+				return
+			}
+			if request.Command == "stop" {
+				_ = ipc.Send(conn, map[string]string{"state": "stopping"}, nil)
+				stop()
+				return
+			}
+			slots := queries
+			switch request.Command {
+			case "reload", "geo-update", "dns-flush":
+				slots = updates
+			}
+			select {
+			case slots <- struct{}{}:
+				<-reading
+				readingHeld = false
+				defer func() { <-slots }()
+			default:
+				ipc.Send(conn, nil, ipc.ErrBusy)
+				return
+			}
+			if ctx.Err() == nil {
+				result, err := s.handle(ctx, request.Command, path)
+				ipc.Send(conn, result, err)
+			}
+		})
 	}
 }
 
@@ -613,17 +683,7 @@ func (s *state) handle(ctx context.Context, command, path string) (any, error) {
 	}
 	var udp session.Stats
 	if command == "status" {
-		udp = s.udp.Stats()
-		if s.kernelUDPDrops != nil {
-			if drops, err := s.kernelUDPDrops(); err == nil {
-				udp.KernelDropped = &drops
-			}
-		}
-		if s.captureUDPDrops != nil {
-			if drops, err := s.captureUDPDrops(); err == nil {
-				udp.CaptureDropped = &drops
-			}
-		}
+		udp = s.udpStats()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -633,7 +693,7 @@ func (s *state) handle(ctx context.Context, command, path string) (any, error) {
 		for name, count := range s.connected {
 			connected[name] = count
 		}
-		result := map[string]any{"state": "running", "generation": s.generation, "capture": s.cfg.Capture.Mode, "capture_state": s.captureState(s.cfg.Capture.Mode), "active_tcp": len(s.active), "connected": connected, "udp": udp}
+		result := map[string]any{"state": "running", "generation": s.generation, "capture": s.cfg.Capture.Mode, "capture_state": s.captureState(s.cfg.Capture.Mode), "active_tcp": len(s.active), "connected": connected, "udp": udp, "tcp": s.tcpStats()}
 		if s.captureStats != nil {
 			result["capture_stats"] = s.captureStats()
 		}
@@ -666,8 +726,6 @@ func (s *state) Overview() (web.OverviewData, error) {
 	captureCfg := s.cfg.Capture
 	maxTCP := s.cfg.Network.MaxConnections
 	dnsMaxEntries := s.cfg.DNS.Cache.MaxEntries
-	kernelDropsFn := s.kernelUDPDrops
-	captureDropsFn := s.captureUDPDrops
 	dnsEngine := s.dns
 	s.mu.Unlock()
 
@@ -684,17 +742,7 @@ func (s *state) Overview() (web.OverviewData, error) {
 	}
 	sort.Slice(activeConns, func(i, j int) bool { return activeConns[i].ID < activeConns[j].ID })
 
-	udp := s.udp.Stats()
-	if kernelDropsFn != nil {
-		if drops, err := kernelDropsFn(); err == nil {
-			udp.KernelDropped = &drops
-		}
-	}
-	if captureDropsFn != nil {
-		if drops, err := captureDropsFn(); err == nil {
-			udp.CaptureDropped = &drops
-		}
-	}
+	udp := s.udpStats()
 
 	driver := captureCfg.Mode
 	if driver == "" || driver == "off" {
@@ -761,6 +809,42 @@ func (s *state) Overview() (web.OverviewData, error) {
 		ActiveConns:  activeConns,
 		UDPStats:     udp,
 		DNSStats:     dnsOverview,
+	}, nil
+}
+
+func (s *state) tcpStats() web.TCPErrors {
+	return web.TCPErrors{
+		LimitRejected: s.tcpRejected.Load(), RoutingFailed: s.tcpRoutingFailed.Load(),
+		PrepareFailed: s.tcpPrepareFailed.Load(), DialFailed: s.tcpDialFailed.Load(), RelayFailed: s.tcpRelayFailed.Load(),
+	}
+}
+
+func (s *state) udpStats() session.Stats {
+	udp := s.udp.Stats()
+	if s.kernelUDPDrops != nil {
+		if drops, err := s.kernelUDPDrops(); err == nil {
+			udp.KernelDropped = &drops
+		}
+	}
+	if s.captureUDPDrops != nil {
+		if drops, err := s.captureUDPDrops(); err == nil {
+			udp.CaptureDropped = &drops
+		}
+	}
+	return udp
+}
+
+func (s *state) Errors() (web.ErrorsData, error) {
+	dns := s.dns.Status()
+	udp := s.udpStats()
+	return web.ErrorsData{
+		StartedAt: s.startedAt, SampledAt: time.Now(),
+		TCP: s.tcpStats(), DNSEnabled: dns.Enabled, DNSFailures: dns.Failures,
+		UDP: web.UDPErrors{
+			Drops: udp.Drops, Failures: udp.Failures, Dropped: udp.Dropped,
+			PendingBytes: udp.PendingBytes, PendingLimit: udp.PendingLimit,
+			KernelDropped: udp.KernelDropped, CaptureDropped: udp.CaptureDropped,
+		},
 	}, nil
 }
 

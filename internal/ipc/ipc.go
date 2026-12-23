@@ -11,6 +11,8 @@ import (
 
 const Version = 1
 
+var ErrBusy = errors.New("IPC endpoint is busy, retry the request")
+
 type Request struct {
 	Version int    `json:"version"`
 	Command string `json:"command"`

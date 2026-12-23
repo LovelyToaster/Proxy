@@ -1,0 +1,105 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestProcessSampler(t *testing.T) {
+	base := time.Now()
+	cpu, rss, reads := 2*time.Second, uint64(4096), 0
+	s := &processSampler{started: base, processors: 4, read: func() (*time.Duration, *uint64) {
+		reads++
+		cpu, rss := cpu, rss
+		return &cpu, &rss
+	}}
+	initial := s.sample(base)
+	if initial.CPUPercent != nil || initial.CPUState != "sampling" || *initial.RSSBytes != rss {
+		t.Fatalf("initial: %+v", initial)
+	}
+	cpu += time.Second
+	if cached := s.sample(base.Add(500 * time.Millisecond)); cached.SampledAt != initial.SampledAt || reads != 1 {
+		t.Fatalf("duplicate read: %+v, reads=%d", cached, reads)
+	}
+	next := s.sample(base.Add(2 * time.Second))
+	if next.CPUPercent == nil || *next.CPUPercent != 12.5 || next.UptimeSeconds != 2 {
+		t.Fatalf("CPU calculation: %+v", next)
+	}
+	zero := s.sample(base.Add(4 * time.Second))
+	if zero.CPUPercent == nil || *zero.CPUPercent != 0 {
+		t.Fatalf("zero CPU: %+v", zero)
+	}
+	cpu = time.Second
+	if rollback := s.sample(base.Add(6 * time.Second)); rollback.CPUPercent != nil {
+		t.Fatalf("CPU clock rollback: %+v", rollback)
+	}
+	if wallRollback := s.sample(base.Add(5 * time.Second)); wallRollback.CPUPercent != nil || !wallRollback.SampledAt.Equal(base.Add(5*time.Second)) {
+		t.Fatalf("wall clock rollback: %+v", wallRollback)
+	}
+	if gap := s.sample(base.Add(12 * time.Second)); gap.CPUPercent != nil {
+		t.Fatalf("long gap: %+v", gap)
+	}
+	s.read = func() (*time.Duration, *uint64) { return nil, nil }
+	if missing := s.sample(base.Add(14 * time.Second)); missing.CPUState != "unavailable" || missing.RSSBytes != nil {
+		t.Fatalf("unavailable: %+v", missing)
+	}
+}
+
+func TestNativeProcessSample(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("no native process collector on this platform")
+	}
+	cpu, rss := readProcess()
+	if cpu == nil || rss == nil || *rss == 0 || processCPUCount() < 1 {
+		t.Fatalf("process measurements unavailable: CPU=%v RSS=%v", cpu, rss)
+	}
+}
+
+func TestDiagnosticEndpoints(t *testing.T) {
+	base := time.Now()
+	mock := &mockProvider{diagnostics: ErrorsData{
+		StartedAt: base, SampledAt: base, TCP: TCPErrors{LimitRejected: 1},
+		UDP: UDPErrors{PendingLimit: 8192},
+	}}
+	server, err := New("127.0.0.1:0", mock, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	do := func(method, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.Handler().ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+	rec := do(http.MethodGet, "/api/errors")
+	var data ErrorsData
+	if err := json.Unmarshal(rec.Body.Bytes(), &data); err != nil || rec.Code != 200 ||
+		data.TCP.LimitRejected != 1 || data.UDP.PendingLimit != 8192 || data.UDP.PendingBytes != 0 ||
+		data.UDP.KernelDropped != nil || data.DNSEnabled || strings.Contains(rec.Body.String(), "active_conns") {
+		t.Fatalf("errors data: %s (%v)", rec.Body, err)
+	}
+	rec = do(http.MethodGet, "/api/performance")
+	var perf PerformanceData
+	if err := json.Unmarshal(rec.Body.Bytes(), &perf); err != nil || rec.Code != 200 ||
+		!perf.StartedAt.Equal(base) || perf.CPUPercent != nil || perf.HeapBytes == 0 || perf.Goroutines == 0 {
+		t.Fatalf("performance data: %s (%v)", rec.Body, err)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("performance response can be cached")
+	}
+	for _, path := range []string{"/api/performance", "/api/errors"} {
+		if rec := do(http.MethodPost, path); rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s accepted POST: %d", path, rec.Code)
+		}
+	}
+	mock.diagnosticErr = errors.New("unavailable")
+	if rec := do(http.MethodGet, "/api/errors"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("errors response: %d", rec.Code)
+	}
+}

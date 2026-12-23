@@ -70,9 +70,37 @@ type OverviewData struct {
 	DNSStats     DNSOverview       `json:"dns_stats"`
 }
 
+type TCPErrors struct {
+	LimitRejected uint64 `json:"limit_rejected"`
+	RoutingFailed uint64 `json:"routing_failed"`
+	PrepareFailed uint64 `json:"prepare_failed"`
+	DialFailed    uint64 `json:"dial_failed"`
+	RelayFailed   uint64 `json:"relay_failed"`
+}
+
+type UDPErrors struct {
+	Drops          session.Drops    `json:"drops"`
+	Failures       session.Failures `json:"failures"`
+	Dropped        uint64           `json:"dropped"`
+	PendingBytes   int64            `json:"pending_bytes"`
+	PendingLimit   int64            `json:"pending_limit"`
+	KernelDropped  *uint64          `json:"kernel_dropped"`
+	CaptureDropped *uint64          `json:"capture_dropped"`
+}
+
+type ErrorsData struct {
+	StartedAt   time.Time `json:"started_at"`
+	SampledAt   time.Time `json:"sampled_at"`
+	TCP         TCPErrors `json:"tcp"`
+	UDP         UDPErrors `json:"udp"`
+	DNSEnabled  bool      `json:"dns_enabled"`
+	DNSFailures uint64    `json:"dns_failures"`
+}
+
 // Provider defines the interface for fetching proxy state and issuing commands.
 type Provider interface {
 	Overview() (OverviewData, error)
+	Errors() (ErrorsData, error)
 	Logs(after uint64) logbuffer.Snapshot
 	LogLevel() logging.LevelStatus
 	SetLogLevel(level string) (logging.LevelStatus, error)
@@ -85,10 +113,11 @@ type Server struct {
 	listener net.Listener
 	http     *http.Server
 	provider Provider
+	process  processSampler
 }
 
 // New creates and binds a new dashboard HTTP server.
-func New(listen string, provider Provider) (*Server, error) {
+func New(listen string, provider Provider, startedAt time.Time) (*Server, error) {
 	if provider == nil {
 		return nil, errors.New("provider cannot be nil")
 	}
@@ -100,11 +129,14 @@ func New(listen string, provider Provider) (*Server, error) {
 	s := &Server{
 		listener: ln,
 		provider: provider,
+		process:  processSampler{started: startedAt, processors: processCPUCount(), read: readProcess},
 	}
 
 	mux := http.NewServeMux()
 	mux.Handle("/", AssetHandler())
 	mux.HandleFunc("/api/overview", s.handleOverview)
+	mux.HandleFunc("/api/performance", s.handlePerformance)
+	mux.HandleFunc("/api/errors", s.handleErrors)
 	mux.HandleFunc("/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/logs/events", s.handleLogsEvents)
 	mux.HandleFunc("/api/logs/level", s.handleLogLevel)
@@ -157,6 +189,33 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := s.provider.Overview()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func (s *Server) handlePerformance(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeDiagnostic(w, s.process.sample(time.Now()), nil)
+}
+
+func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	data, err := s.provider.Errors()
+	writeDiagnostic(w, data, err)
+}
+
+func writeDiagnostic(w http.ResponseWriter, data any, err error) {
+	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
