@@ -326,18 +326,19 @@ body {
 /* 规范化 2x2 对称仪表盘网格，四块尺寸完全一致 */
 .dashboard-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
   margin-bottom: 20px;
 }
 
 @media (max-width: 1024px) {
   .dashboard-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .section-box {
+  min-width: 0;
   padding: 20px;
   border-radius: 8px;
   background-color: var(--bg-card);
@@ -828,4 +829,92 @@ body {
     min-width: 64px;
     font-size: 13px;
   }
+}
+
+.diagnostic-meta, .diagnostic-queue {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+.diagnostic-warning {
+  color: var(--tag-warn);
+  margin-bottom: 12px;
+}
+.diagnostic-stack {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.diagnostic-panel {
+  min-width: 0;
+  align-self: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+.diagnostic-panel h2, .diagnostic-panel h3 {
+  font-size: 15px;
+  margin: 0 0 12px;
+}
+.diagnostic-panel h3 { margin-top: 16px; }
+.diagnostic-panel dl { margin: 0; }
+.diagnostic-panel dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.diagnostic-panel dd {
+  margin: 0;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.diagnostic-panel progress {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 7px;
+  margin-bottom: 8px;
+  border: 0;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--bar-bg);
+}
+.diagnostic-panel progress::-webkit-progress-bar { background: var(--bar-bg); }
+.diagnostic-panel progress::-webkit-progress-value { background: var(--bar-fill); }
+.diagnostic-panel progress::-moz-progress-bar { background: var(--bar-fill); }
+.diagnostics .metric-card { min-width: 0; }
+.diagnostics .metric-value { overflow-wrap: anywhere; }
+.diagnostic-chart { display: flex; gap: 8px; }
+.chart-scale, .chart-times {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.chart-scale {
+  flex-direction: column;
+  text-align: right;
+  height: 160px;
+}
+.chart-plot { flex: 1; min-width: 0; }
+.chart-plot svg { display: block; width: 100%; height: 160px; }
+.chart-plot path, .chart-plot polyline {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+.chart-plot path { stroke: var(--border); }
+.chart-plot polyline { stroke: var(--bar-fill); stroke-width: 2; }
+.chart-plot circle { fill: var(--bar-fill); }
+
+@media (max-width: 480px) {
+  .diagnostics .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diagnostic-panel { padding: 12px; }
+  .top-header { padding-inline: 8px; gap: 6px; }
+  .top-header-left, .top-header-actions { gap: 5px; }
+  .top-header .action-btn { padding-inline: 6px; white-space: nowrap; }
 }

@@ -21,6 +21,8 @@
       <button id="nav-overview" class="nav-item active" onclick="switchTab('overview')">
         总览
       </button>
+      <button id="nav-performance" class="nav-item" onclick="switchTab('performance')">性能</button>
+      <button id="nav-errors" class="nav-item" onclick="switchTab('errors')">异常</button>
       <button id="nav-logs" class="nav-item" onclick="switchTab('logs')">
         日志
       </button>
@@ -49,7 +51,7 @@
       </div>
 
       <div class="top-header-actions">
-        <button class="action-btn" onclick="fetchOverviewData(true)" title="刷新数据">
+        <button class="action-btn" onclick="refreshPage(true)" title="刷新数据">
           刷新数据
         </button>
         <button class="action-btn" onclick="flushDNS()" title="清空 DNS 缓存">
@@ -82,8 +84,6 @@
           <div class="metric-card">
             <div class="metric-label">UDP 传输统计</div>
             <div id="metric-udp-sessions" class="metric-value"><span class="skeleton skeleton-lg"></span></div>
-            <div id="metric-udp-drops" class="metric-sub"><span class="skeleton skeleton-sm"></span></div>
-            <div class="metric-sub" id="udp-budget"></div>
           </div>
           <div class="metric-card">
             <div class="metric-label">DNS 缓存记录</div>
@@ -166,7 +166,15 @@
         </div>
       </section>
 
-      <!-- 视图 2：日志 -->
+      <section id="view-performance" class="diagnostics hidden">
+        <p id="performance-warning" class="diagnostic-warning" role="status" hidden></p>
+        <div id="performance-data">正在加载性能数据…</div>
+      </section>
+      <section id="view-errors" class="diagnostics hidden">
+        <p id="errors-warning" class="diagnostic-warning" role="status" hidden></p>
+        <div id="errors-data">正在加载异常数据…</div>
+      </section>
+      <!-- 日志 -->
       <section id="view-logs" class="logs-view hidden">
         <div class="logs-toolbar">
           <div class="logs-filters">

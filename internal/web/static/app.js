@@ -70,35 +70,55 @@ function toggleSidebar(forceState) {
 }
 
 // 标签页切换
+const pageTitles = { overview: '系统总览', performance: '性能', errors: '异常', logs: '实时日志' };
 let currentTab = 'overview';
+
+function tabFromHash(hash) {
+  const tab = hash.slice(1);
+  return Object.hasOwn(pageTitles, tab) ? tab : 'overview';
+}
+
 function switchTab(tab) {
+  window.location.hash = tab;
+}
+
+function showTab(tab) {
+  cancelPageRequests();
+  stopLogStream();
   currentTab = tab;
-  const overviewNav = document.getElementById('nav-overview');
-  const logsNav = document.getElementById('nav-logs');
-  const overviewView = document.getElementById('view-overview');
-  const logsView = document.getElementById('view-logs');
-  const pageTitle = document.getElementById('page-title');
-
-  if (tab === 'overview') {
-    overviewView.classList.remove('hidden');
-    logsView.classList.add('hidden');
-    overviewNav.classList.add('active');
-    logsNav.classList.remove('active');
-    pageTitle.innerText = '系统总览';
-    fetchOverviewData(true);
-  } else {
-    overviewView.classList.add('hidden');
-    logsView.classList.remove('hidden');
-    logsNav.classList.add('active');
-    overviewNav.classList.remove('active');
-    pageTitle.innerText = '实时日志';
-    fetchLogLevel();
-    scrollToBottom();
+  for (const key of Object.keys(pageTitles)) {
+    document.getElementById('view-' + key).classList.toggle('hidden', key !== tab);
+    const button = document.getElementById('nav-' + key);
+    button.classList.toggle('active', key === tab);
+    if (key === tab) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
   }
+  document.getElementById('page-title').innerText = pageTitles[tab];
+  refreshPage();
+  if (tab === 'logs') scrollToBottom();
+  if (window.innerWidth <= 768) toggleSidebar(false);
+}
 
-  if (window.innerWidth <= 768) {
-    toggleSidebar(false);
+function cancelPageRequests() {
+  overviewController?.abort();
+  overviewController = null;
+  overviewInFlight = false;
+  diagnosticController?.abort();
+  diagnosticController = null;
+  if (currentTab === 'performance') performanceGap = true;
+}
+
+function refreshPage(force = false) {
+  if (document.hidden) return;
+  if (currentTab === 'overview') return fetchOverviewData(force);
+  if (currentTab === 'logs') {
+    if (force || streamMode === 'idle') {
+      fetchLogLevel();
+      initLogStream();
+    }
+    return;
   }
+  return fetchDiagnostic(currentTab, force);
 }
 
 function formatDuration(str) {
@@ -108,7 +128,6 @@ function formatDuration(str) {
 }
 
 // 总览数据获取与渲染
-let overviewTimer = null;
 let overviewInFlight = false;
 let overviewController = null;
 let hasLoadedOnce = false;
@@ -201,17 +220,8 @@ function renderOverview(data, forceRender = false) {
 
   // 卡片 3: UDP 传输
   const udpSessionsElem = document.getElementById('metric-udp-sessions');
-  const udpDropsElem = document.getElementById('metric-udp-drops');
-  if (data.udp_stats) {
-    if (udpSessionsElem) udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
-    const budget = document.getElementById('udp-budget');
-    if (budget && data.udp_stats.pending_limit) {
-      const u = data.udp_stats;
-      budget.textContent = '发送队列 ' + Math.ceil(u.pending_bytes / 1024) + ' / ' +
-        (u.pending_limit / 1024) + ' KiB，超预算丢包 ' + u.budget_dropped;
-    }
-    const drops = (data.udp_stats.dropped || 0) + (data.udp_stats.kernel_dropped || 0) + (data.udp_stats.capture_dropped || 0);
-    if (udpDropsElem) udpDropsElem.innerText = `丢包计数 ${drops}`;
+  if (udpSessionsElem && data.udp_stats) {
+    udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
   }
 
   // 卡片 4: DNS 缓存
@@ -475,13 +485,190 @@ function drawPieSlices(canvas, items, total) {
   });
 }
 
+
+let diagnosticController = null;
+const diagnosticSnapshots = {};
+let performanceSamples = [];
+let performanceStartedAt;
+let performanceGap = true;
+
+async function fetchDiagnostic(tab, force) {
+  if (diagnosticController && !force) return;
+  diagnosticController?.abort();
+  const controller = new AbortController();
+  diagnosticController = controller;
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  const warning = document.getElementById(tab + '-warning');
+  try {
+    const response = await fetch('/api/' + tab, { signal: controller.signal, cache: 'no-store' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    if (controller !== diagnosticController) return;
+    if (tab === 'performance') renderPerformance(data);
+    else renderErrors(data);
+    diagnosticSnapshots[tab] = data;
+    warning.hidden = true;
+  } catch (error) {
+    if (controller !== diagnosticController) return;
+    if (tab === 'performance') performanceGap = true;
+    const previous = diagnosticSnapshots[tab];
+    warning.textContent = previous
+      ? '数据已过期，上次更新于 ' + localTime(previous.sampled_at) + '，正在重试。'
+      : '暂时无法加载数据，正在重试。';
+    warning.hidden = false;
+    if (!previous) document.getElementById(tab + '-data').textContent = '';
+  } finally {
+    clearTimeout(timeout);
+    if (controller === diagnosticController) diagnosticController = null;
+  }
+}
+
+function localTime(value) {
+  const time = new Date(value);
+  return Number.isFinite(time.getTime()) ? time.toLocaleString() : '不可用';
+}
+
+function diagnosticValue(value, unit = '') {
+  return Number.isFinite(value) ? value.toLocaleString() + unit : '不可用';
+}
+
+function formatBytes(bytes) {
+  return Number.isFinite(bytes) ? (bytes / 1048576).toFixed(1) + ' MiB' : '不可用';
+}
+
+function diagnosticCard(label, value) {
+  return '<div class="metric-card"><div class="metric-label">' + label +
+    '</div><div class="metric-value">' + value + '</div></div>';
+}
+
+function diagnosticRow(label, value, unit) {
+  return '<div><dt>' + label + '</dt><dd>' + diagnosticValue(value, unit) + '</dd></div>';
+}
+
+function formatUptime(seconds) {
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + seconds % 60 + ' 秒';
+}
+
+function recordPerformance(data) {
+  if (data.started_at !== performanceStartedAt) {
+    performanceStartedAt = data.started_at;
+    performanceSamples = [];
+    performanceGap = true;
+  }
+  const time = Date.parse(data.sampled_at);
+  if (!Number.isFinite(time)) return;
+  const last = performanceSamples.at(-1);
+  if (last && time <= last.time) return;
+  performanceSamples.push({
+    time,
+    cpu: data.cpu_percent,
+    rss: Number.isFinite(data.rss_bytes) ? data.rss_bytes / 1048576 : null,
+    gap: performanceGap || (last && time - last.time > 4000)
+  });
+  performanceGap = false;
+  performanceSamples = performanceSamples.filter(sample => sample.time >= time - 300000).slice(-150);
+}
+
+function trendChart(title, field, minimumScale, unit) {
+  const samples = performanceSamples;
+  if (!samples.some(sample => Number.isFinite(sample[field]))) {
+    return '<section class="diagnostic-panel"><h2>' + title + '</h2><p class="metric-sub">暂无可用样本</p></section>';
+  }
+  const end = samples.at(-1).time;
+  const scale = Math.ceil(Math.max(minimumScale, ...samples.map(sample => sample[field] ?? 0)));
+  const segments = [];
+  let points = [];
+  for (const sample of samples) {
+    const valid = Number.isFinite(sample[field]);
+    if ((sample.gap || !valid) && points.length) {
+      segments.push(points);
+      points = [];
+    }
+    if (valid) {
+      const x = (sample.time - end + 300000) / 300000 * 600;
+      const y = 155 - sample[field] / scale * 150;
+      points.push([x.toFixed(2), y.toFixed(2)]);
+    }
+  }
+  if (points.length) segments.push(points);
+  const lines = segments.map(segment => segment.length > 1
+    ? '<polyline points="' + segment.map(point => point.join(',')).join(' ') + '"/>'
+    : '<circle cx="' + segment[0][0] + '" cy="' + segment[0][1] + '" r="3"/>').join('');
+  return '<section class="diagnostic-panel"><h2>' + title + '</h2>' +
+    '<div class="diagnostic-chart"><div class="chart-scale"><span>' + scale + unit +
+    '</span><span>0' + unit + '</span></div><div class="chart-plot">' +
+    '<svg viewBox="0 0 604 160" preserveAspectRatio="none" role="img" aria-label="' + title + '">' +
+    '<path d="M0 5H604 M0 80H604 M0 155H604"/>' + lines +
+    '</svg><div class="chart-times"><span>5 分钟前</span><span>最近采样</span></div></div></div></section>';
+}
+
+function renderPerformance(data) {
+  recordPerformance(data);
+  const cpu = Number.isFinite(data.cpu_percent) ? data.cpu_percent.toFixed(1) + '%'
+    : data.cpu_state === 'sampling' ? '采样中' : '不可用';
+  document.getElementById('performance-data').innerHTML = '<div class="overview-grid">' +
+    diagnosticCard('进程 CPU', cpu) + diagnosticCard('常驻内存', formatBytes(data.rss_bytes)) +
+    diagnosticCard('Go 堆使用量', formatBytes(data.heap_bytes)) +
+    diagnosticCard('协程数', diagnosticValue(data.goroutines)) + '</div>' +
+    '<p class="diagnostic-meta">运行时长 ' + formatUptime(data.uptime_seconds) + ' · 最近采样 ' + localTime(data.sampled_at) + '</p>' +
+    '<div class="dashboard-grid">' + trendChart('CPU 占用率', 'cpu', 100, '%') +
+    trendChart('常驻内存', 'rss', 1, ' MiB') + '</div>';
+}
+
+function renderErrors(data) {
+  const tcp = data.tcp || {};
+  const udp = data.udp || {};
+  const drops = udp.drops || {};
+  const failures = udp.failures || {};
+  const hasQueue = Number.isFinite(udp.pending_bytes) && Number.isFinite(udp.pending_limit) && udp.pending_limit > 0;
+  const queue = hasQueue
+    ? Math.ceil(udp.pending_bytes / 1024) + ' / ' + udp.pending_limit / 1024 + ' KiB'
+    : '不可用';
+  const progress = hasQueue ? '<progress aria-label="发送队列占用" max="' + udp.pending_limit +
+    '" value="' + udp.pending_bytes + '"></progress>' : '';
+  const dns = data.dns_enabled === true ? diagnosticValue(data.dns_failures, ' 次查询')
+    : data.dns_enabled === false ? '未启用' : '不可用';
+  document.getElementById('errors-data').innerHTML =
+    '<p class="diagnostic-meta">服务启动于 ' + localTime(data.started_at) + ' · 最近采样 ' + localTime(data.sampled_at) + '</p>' +
+    '<div class="dashboard-grid"><div class="diagnostic-stack">' +
+    '<section class="diagnostic-panel"><h2>TCP</h2><dl>' +
+    diagnosticRow('连接超限拒绝', tcp.limit_rejected, ' 个连接') +
+    diagnosticRow('路由失败', tcp.routing_failed, ' 个连接') +
+    diagnosticRow('拨号准备失败', tcp.prepare_failed, ' 个连接') +
+    diagnosticRow('最终拨号失败', tcp.dial_failed, ' 个连接') +
+    diagnosticRow('转发失败', tcp.relay_failed, ' 个连接') +
+    '</dl></section>' +
+    '<section class="diagnostic-panel"><h2>DNS</h2><dl><div><dt>查询失败</dt><dd>' + dns +
+    '</dd></div></dl></section></div>' +
+    '<section class="diagnostic-panel"><h2>UDP</h2><p class="diagnostic-queue">发送队列 ' + queue +
+    '</p>' + progress + '<dl>' +
+    diagnosticRow('队列超预算丢包', drops.budget, ' 个包') +
+    diagnosticRow('用户态丢包', udp.dropped, ' 个包') +
+    diagnosticRow('输入异常', drops.invalid_input, ' 个包') +
+    diagnosticRow('无路由', drops.no_route, ' 个包') +
+    diagnosticRow('会话超限', drops.session_limit, ' 个包') +
+    diagnosticRow('单会话队列满', drops.queue_full, ' 个包') +
+    diagnosticRow('会话退出残留', drops.session_exit, ' 个包') +
+    diagnosticRow('内核丢包', udp.kernel_dropped, ' 个包') +
+    diagnosticRow('捕获层丢包', udp.capture_dropped, ' 个包') +
+    '</dl><h3>会话收发异常</h3><dl>' +
+    diagnosticRow('会话建立失败', failures.open, ' 次') +
+    diagnosticRow('回包准备失败', failures.reply_setup, ' 次') +
+    diagnosticRow('发送失败', failures.send, ' 次') +
+    diagnosticRow('接收失败', failures.receive, ' 次') +
+    diagnosticRow('回包发送失败', failures.reply_write, ' 次') +
+    '</dl></section></div>';
+}
+
 // 快捷操作
 async function flushDNS() {
   try {
     const res = await fetch('/api/dns/flush', { method: 'POST' });
     if (res.ok) {
       alert('DNS 缓存已成功清空');
-      fetchOverviewData(true);
+      refreshPage(true);
     } else {
       alert((await res.text()).trim() || '清空 DNS 缓存失败');
     }
@@ -499,8 +686,7 @@ async function reloadConfig() {
     const res = await fetch('/api/reload', { method: 'POST' });
     if (res.ok) {
       alert('配置重新加载成功');
-      fetchOverviewData(true);
-      fetchLogLevel();
+      refreshPage(true);
     } else {
       alert((await res.text()).trim() || '配置重新加载失败');
     }
@@ -520,6 +706,7 @@ let autoScroll = true;
 let streamActive = true;
 let eventSource = null;
 let pollTimer = null;
+let logPollController = null;
 let streamMode = 'idle'; // 'idle' | 'sse' | 'polling'
 let pendingRenderLogs = [];
 let logFlushScheduled = false;
@@ -536,22 +723,31 @@ function schedulePollLogs(delayMs) {
   pollTimer = setTimeout(pollLogs, delayMs);
 }
 
-function initLogStream() {
+function stopLogStream() {
+  streamMode = 'idle';
   stopPollLogs();
+  logPollController?.abort();
+  logPollController = null;
   if (eventSource) {
     eventSource.close();
     eventSource = null;
   }
 
+}
+
+function initLogStream() {
+  stopLogStream();
   if (window.EventSource) {
     streamMode = 'sse';
-    eventSource = new EventSource('/api/logs/events');
+    const source = new EventSource('/api/logs/events?after=' + lastLogID);
+    eventSource = source;
     eventSource.onopen = function () {
+      if (source !== eventSource) return;
       streamMode = 'sse';
       stopPollLogs();
     };
     eventSource.onmessage = function (event) {
-      if (!streamActive) return;
+      if (source !== eventSource || !streamActive) return;
       try {
         const entry = JSON.parse(event.data);
         appendLogEntry(entry);
@@ -560,6 +756,7 @@ function initLogStream() {
       }
     };
     eventSource.onerror = function () {
+      if (source !== eventSource) return;
       if (streamMode !== 'polling') {
         streamMode = 'polling';
         schedulePollLogs(2000);
@@ -578,10 +775,13 @@ async function pollLogs() {
     schedulePollLogs(1000);
     return;
   }
+  const controller = new AbortController();
+  logPollController = controller;
   try {
-    const res = await fetch(`/api/logs?after=${lastLogID}`);
+    const res = await fetch(`/api/logs?after=${lastLogID}`, { signal: controller.signal });
     if (res.ok) {
       const snapshot = await res.json();
+      if (controller !== logPollController) return;
       if (snapshot.entries && snapshot.entries.length > 0) {
         snapshot.entries.forEach(entry => appendLogEntry(entry));
       }
@@ -590,6 +790,8 @@ async function pollLogs() {
       }
     }
   } catch (e) {}
+  if (controller !== logPollController) return;
+  logPollController = null;
   if (streamMode === 'polling') {
     schedulePollLogs(1000);
   }
@@ -852,23 +1054,22 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && currentTab === 'overview') {
-      fetchOverviewData();
+    if (document.hidden) {
+      cancelPageRequests();
+      stopLogStream();
+    } else {
+      refreshPage();
     }
   });
+  window.addEventListener('hashchange', () => showTab(tabFromHash(window.location.hash)));
 
   // 恢复保存的主题
   const saved = localStorage.getItem('proxy_theme');
   if (saved) currentTheme = saved;
   applyTheme();
 
-  // 初始加载
-  fetchOverviewData();
-  fetchLogLevel();
-  overviewTimer = setInterval(() => {
-    if (!document.hidden && currentTab === 'overview') {
-      fetchOverviewData();
-    }
+  showTab(tabFromHash(window.location.hash));
+  setInterval(() => {
+    if (currentTab !== 'logs') refreshPage();
   }, 2000);
-  initLogStream();
 });

@@ -7,19 +7,24 @@ const vm = require('node:vm');
 function dashboard() {
   const warning = { hidden: true };
   const notices = [];
+  const elements = new Map([['overview-warning', warning]]);
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, { hidden: true, classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, removeAttribute() {} });
+    return elements.get(id);
+  };
   const ctx = vm.createContext({
     AbortController, setTimeout, clearTimeout,
     window: { matchMedia: () => ({ addEventListener() {} }) },
     document: {
       addEventListener() {},
-      getElementById: id => id === 'overview-warning' ? warning : null
+      getElementById: element
     },
     alert: message => notices.push(message)
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8'), ctx);
   const renders = [];
   ctx.renderOverview = value => renders.push(value);
-  return { ctx, warning, notices, renders };
+  return { ctx, warning, notices, renders, element };
 }
 
 test('首次超时、恢复、再次离线及恢复', async () => {
@@ -66,4 +71,69 @@ test('重载防重复提交并展示服务返回的重启提示', async () => {
   await Promise.all([ctx.reloadConfig(), ctx.reloadConfig()]);
   assert.equal(count, 1);
   assert.deepEqual(notices, ['web.listen 请执行 proxy restart']);
+});
+
+test('总览是默认页，异常仅通过同级导航进入', () => {
+  const { ctx } = dashboard();
+  for (const [hash, view] of [['', 'overview'], ['#invalid', 'overview'], ['#toString', 'overview'],
+    ['#performance', 'performance'], ['#errors', 'errors'], ['#logs', 'logs']]) {
+    assert.equal(ctx.tabFromHash(hash), view);
+  }
+  const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
+  assert.match(html, /nav-overview[\s\S]*nav-performance[\s\S]*nav-errors[\s\S]*nav-logs/);
+  assert.doesNotMatch(html, /查看异常|metric-udp-drops|udp-budget/);
+});
+
+test('异常页区分零值、未启用和缺失，使用实际队列预算', () => {
+  const { ctx, element } = dashboard();
+  const udp = { pending_limit: 8388608, pending_bytes: 0, dropped: 0, drops: { budget: 0 }, kernel_dropped: null };
+  ctx.renderErrors({ tcp: { limit_rejected: 0 }, udp, dns_enabled: false });
+  const view = element('errors-data');
+  assert.match(view.innerHTML, /发送队列 0 \/ 8192 KiB<\/p><progress[^>]+><\/progress><dl><div><dt>队列超预算丢包<\/dt><dd>0 个包<\/dd>/);
+  assert.match(view.innerHTML, /内核丢包<\/dt><dd>不可用/);
+  assert.match(view.innerHTML, /查询失败<\/dt><dd>未启用/);
+  ctx.renderErrors({ udp: { ...udp, pending_limit: 3072, pending_bytes: 1024 }, dns_enabled: true, dns_failures: 0 });
+  assert.match(view.innerHTML, /发送队列 1 \/ 3 KiB/);
+  assert.match(view.innerHTML, /查询失败<\/dt><dd>0 次查询/);
+});
+
+test('切页和手动刷新忽略迟到响应，首次失败与过期分别提示', async () => {
+  const { ctx, element } = dashboard();
+  const requests = [];
+  ctx.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
+  const older = ctx.fetchDiagnostic('performance');
+  ctx.cancelPageRequests();
+  const errors = ctx.fetchDiagnostic('errors', true);
+  assert.equal(requests[0].signal.aborted, true);
+  requests[0].resolve({ ok: true, json: async () => ({ cpu_percent: 12 }) });
+  requests[1].resolve({ ok: false });
+  await Promise.all([older, errors]);
+  assert.notEqual(element('performance-warning').hidden, false);
+  assert.match(element('errors-warning').textContent, /暂时无法加载/);
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ sampled_at: '2026-01-01T00:00:00Z' }) });
+  await ctx.fetchDiagnostic('errors', true);
+  const view = element('errors-data').innerHTML;
+  assert.equal(element('errors-warning').hidden, true);
+  ctx.fetch = async () => ({ ok: false });
+  await ctx.fetchDiagnostic('errors', true);
+  assert.match(element('errors-warning').textContent, /数据已过期/);
+  assert.equal(element('errors-data').innerHTML, view);
+});
+
+test('性能趋势有界，重复时间去重，断档不连线，重启清空', () => {
+  const { ctx, element } = dashboard();
+  ctx.sample = { started_at: 'first', uptime_seconds: 10, cpu_percent: 0, rss_bytes: 1024, heap_bytes: 0, goroutines: 7 };
+  vm.runInContext('for (let i = 0; i < 160; i++) recordPerformance({ ...sample, sampled_at: new Date(i * 2000).toISOString() })', ctx);
+  assert.equal(vm.runInContext('performanceSamples.length', ctx), 150);
+  vm.runInContext('currentTab = "performance"; cancelPageRequests();', ctx);
+  vm.runInContext('renderPerformance({ ...sample, sampled_at: new Date(320000).toISOString() })', ctx);
+  assert.equal(vm.runInContext('performanceSamples.at(-1).gap', ctx), true);
+  assert.match(element('performance-data').innerHTML, /<circle /);
+  vm.runInContext('recordPerformance({ ...sample, sampled_at: new Date(320000).toISOString() })', ctx);
+  assert.equal(vm.runInContext('performanceSamples.at(-1).gap', ctx), true);
+  vm.runInContext('renderPerformance({ ...sample, started_at: "second", sampled_at: new Date(322000).toISOString(), cpu_percent: null, cpu_state: "sampling", rss_bytes: null })', ctx);
+  assert.equal(vm.runInContext('performanceSamples.length', ctx), 1);
+  assert.match(element('performance-data').innerHTML, /采样中/);
+  assert.match(element('performance-data').innerHTML, /不可用/);
+  assert.doesNotMatch(element('performance-data').innerHTML, /<polyline/);
 });
