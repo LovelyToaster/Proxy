@@ -734,6 +734,10 @@ func exchange(up upstream.Upstream, query *dns.Msg) (*dns.Msg, error) {
 		return nil, errors.New("no DNS upstream selected")
 	}
 	response, err := up.Exchange(query)
+	return checkedResponse(query, response, err)
+}
+
+func checkedResponse(query, response *dns.Msg, err error) (*dns.Msg, error) {
 	if err != nil {
 		return nil, err
 	}

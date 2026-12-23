@@ -29,13 +29,19 @@ type systemUpstream struct {
 func (s *systemUpstream) Address() string { return "system" }
 func (s *systemUpstream) Close() error    { return nil }
 
-func (s *systemUpstream) candidates(name string) ([]netip.AddrPort, error) {
+func (s *systemUpstream) candidates(ctx context.Context, name string) ([]netip.AddrPort, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if time.Since(s.refreshed) >= 3*time.Second {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		servers, err := s.discover(ctx)
+		discover, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		servers, err := s.discover(discover)
 		cancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		s.servers, s.err, s.refreshed = servers, err, time.Now()
 	}
 	if s.err != nil {
@@ -62,7 +68,7 @@ func (s *systemUpstream) candidates(name string) ([]netip.AddrPort, error) {
 }
 
 func (s *systemUpstream) cacheKeyPolicy(base, name string) string {
-	targets, err := s.candidates(name)
+	targets, err := s.candidates(context.Background(), name)
 	if err == nil && len(targets) > 0 {
 		h := fnv.New64a()
 		for _, target := range targets {
@@ -85,12 +91,16 @@ func (s *systemUpstream) cacheKeyPolicy(base, name string) string {
 }
 
 func (s *systemUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
-	targets, err := s.candidates(q.Question[0].Name)
+	return s.ExchangeContext(context.Background(), q)
+}
+
+func (s *systemUpstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	targets, err := s.candidates(ctx, q.Question[0].Name)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
-	defer cancel()
 	var failures error
 	for i, target := range targets {
 		deadline, _ := ctx.Deadline()
@@ -100,10 +110,10 @@ func (s *systemUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
 		}
 		attempt, stop := context.WithTimeout(ctx, budget)
 		udp := &dns.Client{Net: "udp", Dialer: &s.dialer, Timeout: budget}
-		result, _, err := udp.ExchangeContext(attempt, q, target.String())
+		result, err := exchangeDNS(attempt, udp, q, target.String())
 		if err == nil && result.Truncated {
 			tcp := &dns.Client{Net: "tcp", Dialer: &s.dialer, Timeout: budget}
-			result, _, err = tcp.ExchangeContext(attempt, q, target.String())
+			result, err = exchangeDNS(attempt, tcp, q, target.String())
 		}
 		stop()
 		if err == nil && result.Rcode != dns.RcodeServerFailure {
@@ -111,5 +121,5 @@ func (s *systemUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
 		}
 		failures = errors.Join(failures, err)
 	}
-	return nil, errors.Join(errors.New("system DNS upstreams did not answer"), failures)
+	return nil, errors.Join(errors.New("system DNS upstreams did not answer"), failures, ctx.Err())
 }

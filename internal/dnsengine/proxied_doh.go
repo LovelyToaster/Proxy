@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,8 +23,13 @@ import (
 	"proxy.local/m0/internal/outbound"
 )
 
+type dohRequestContextKey struct{}
+
 type proxiedDoH struct {
-	address   string
+	timeout   time.Duration
+	endpoint  *url.URL
+	port      uint16
+	resolver  upstream.Resolver
 	client    *http.Client
 	transport *http.Transport
 	bootstrap []io.Closer
@@ -64,7 +70,7 @@ func newProxiedDoH(cfg config.DNSUpstream, listen []netip.AddrPort, timeout time
 		resolver = dialer.Resolver
 	}
 	var boot upstream.ParallelResolver
-	result := &proxiedDoH{address: u.String()}
+	result := &proxiedDoH{endpoint: u, port: uint16(parsed), timeout: timeout}
 	for _, addr := range cfg.Bootstrap {
 		r := bootstrapResolver(addr, timeout)
 		boot = append(boot, r)
@@ -73,37 +79,21 @@ func newProxiedDoH(cfg config.DNSUpstream, listen []netip.AddrPort, timeout time
 	if len(boot) > 0 {
 		resolver = boot
 	}
+	result.resolver = resolver
 	result.transport = &http.Transport{
-		ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+		ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: u.Hostname()},
 		MaxIdleConns: 8, MaxIdleConnsPerHost: 4, MaxConnsPerHost: 16, IdleConnTimeout: 30 * time.Second,
 		TLSHandshakeTimeout: timeout, ResponseHeaderTimeout: timeout,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, portString, err := net.SplitHostPort(address)
+		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+			// The transport can detach dialing from the request for connection pooling.
+			if request, ok := ctx.Value(dohRequestContextKey{}).(context.Context); ok {
+				ctx = request
+			}
+			target, err := netip.ParseAddrPort(address)
 			if err != nil {
 				return nil, err
 			}
-			port, err := net.LookupPort("tcp", portString)
-			if err != nil {
-				return nil, err
-			}
-			var addresses []netip.Addr
-			if ip, err := netip.ParseAddr(host); err == nil {
-				addresses = []netip.Addr{ip}
-			} else {
-				addresses, err = resolver.LookupNetIP(ctx, "ip", host)
-				if err != nil {
-					return nil, err
-				}
-			}
-			var failures error
-			for _, addr := range addresses {
-				conn, err := outbound.Dial(ctx, dialer, proxy, netip.AddrPortFrom(addr.Unmap(), uint16(port)), timeout)
-				if err == nil {
-					return conn, nil
-				}
-				failures = errors.Join(failures, err)
-			}
-			return nil, errors.Join(errors.New("DoH outbound connection failed"), failures)
+			return outbound.Dial(ctx, dialer, proxy, target, timeout)
 		},
 	}
 	result.client = &http.Client{Transport: result.transport, Timeout: timeout,
@@ -111,22 +101,64 @@ func newProxiedDoH(cfg config.DNSUpstream, listen []netip.AddrPort, timeout time
 	return result, nil
 }
 
-func (p *proxiedDoH) Address() string { return p.address }
+func (p *proxiedDoH) Address() string { return p.endpoint.String() }
 func (p *proxiedDoH) Close() error {
 	p.transport.CloseIdleConnections()
 	return closeAll(p.bootstrap)
 }
 func (p *proxiedDoH) Exchange(q *dns.Msg) (*dns.Msg, error) {
+	return p.ExchangeContext(context.Background(), q)
+}
+
+func (p *proxiedDoH) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
 	request := q.Copy()
 	request.Id = 0
 	wire, err := request.Pack()
 	if err != nil {
 		return nil, err
 	}
-	r, err := http.NewRequest(http.MethodPost, p.address, bytes.NewReader(wire))
+	host := p.endpoint.Hostname()
+	var addresses []netip.Addr
+	if ip, err := netip.ParseAddr(host); err == nil {
+		addresses = []netip.Addr{ip}
+	} else {
+		lookup, stop := attemptContext(ctx, 2)
+		addresses, err = p.resolver.LookupNetIP(lookup, "ip", host)
+		stop()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var failures error
+	for i, ip := range addresses {
+		if ctx.Err() != nil {
+			break
+		}
+		attempt, stop := attemptContext(ctx, len(addresses)-i)
+		answer, err := p.exchangeAddress(attempt, ip.Unmap(), wire, request)
+		stop()
+		if err == nil {
+			answer.Id = q.Id
+			return answer, nil
+		}
+		failures = errors.Join(failures, err)
+	}
+	return nil, errors.Join(errors.New("DoH upstream addresses failed"), failures, ctx.Err())
+}
+
+func (p *proxiedDoH) exchangeAddress(ctx context.Context, ip netip.Addr, wire []byte, request *dns.Msg) (*dns.Msg, error) {
+	// Key the connection pool by the selected IP and keep the original Host and SNI.
+	u := *p.endpoint
+	u.Host = net.JoinHostPort(ip.String(), strconv.Itoa(int(p.port)))
+	ctx = context.WithValue(ctx, dohRequestContextKey{}, ctx)
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(wire))
 	if err != nil {
 		return nil, err
 	}
+	r.Host = p.endpoint.Host
 	r.Header.Set("Content-Type", "application/dns-message")
 	r.Header.Set("Accept", "application/dns-message")
 	response, err := p.client.Do(r)
@@ -161,6 +193,5 @@ func (p *proxiedDoH) Exchange(q *dns.Msg) (*dns.Msg, error) {
 			return nil, errors.New("DoH response question mismatch")
 		}
 	}
-	answer.Id = q.Id
 	return answer, nil
 }
