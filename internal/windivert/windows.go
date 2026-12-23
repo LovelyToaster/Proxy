@@ -74,7 +74,14 @@ func (l *library) openHandle(filter string, layer, flags uintptr) (uintptr, erro
 	handle, _, callErr := l.open.Call(uintptr(unsafe.Pointer(text)), layer, 0, flags)
 	runtime.KeepAlive(text)
 	if handle == ^uintptr(0) {
-		return 0, fmt.Errorf("WinDivertOpen (administrator privileges required): %w", callErr)
+		switch {
+		case errors.Is(callErr, windows.ERROR_ACCESS_DENIED):
+			return 0, fmt.Errorf("WinDivertOpen (administrator privileges required): %w", callErr)
+		case errors.Is(callErr, windows.ERROR_FILE_NOT_FOUND), errors.Is(callErr, windows.ERROR_PATH_NOT_FOUND):
+			return 0, fmt.Errorf("WinDivertOpen (check WinDivert64.sys and the registered WinDivert driver path): %w", callErr)
+		default:
+			return 0, fmt.Errorf("WinDivertOpen: %w", callErr)
+		}
 	}
 	return handle, nil
 }

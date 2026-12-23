@@ -19,8 +19,9 @@ try {
         throw 'The DNS 53 fixtures would overlap a configured Windows resolver. Run the smoke test in an isolated Windows environment.'
     }
 
+    $tempRoot = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) '.'))
     $lab = (New-Item -ItemType Directory -Path (
-        Join-Path ([IO.Path]::GetTempPath()) ('proxy-windivert-' + [guid]::NewGuid())
+        Join-Path $tempRoot ('proxy-windivert-' + [guid]::NewGuid())
     )).FullName
     $children = [Collections.Generic.List[Diagnostics.Process]]::new()
     $oldGOOS = $env:GOOS
@@ -202,12 +203,9 @@ routing:
         $dns4 = '127.0.0.1:53'
         $dns6 = '[::1]:53'
         $upstream = "127.0.0.1:$(Get-LabPort)"
-        foreach ($endpoint in @($dns4, $dns6, $upstream)) {
-            $env:PROXY_M3_DNS_FIXTURE = $endpoint
-            $null = Start-Fixture -Binary $fixture -Arguments @('-test.v', '-test.run=^TestM3LabUpstream$') -Ready 'DNS fixture ready'
-        }
-        Probe-DNS $dnsClient $dns4 $dns4
-        Probe-DNS $dnsClient $dns6 $dns6
+        $dnsFixtureArgs = @('-test.v', '-test.run=^TestM3LabUpstream$')
+        $env:PROXY_M3_DNS_FIXTURE = $upstream
+        $null = Start-Fixture -Binary $fixture -Arguments $dnsFixtureArgs -Ready 'DNS fixture ready'
         $yamlDNSApp = $dnsClient.Replace("'", "''")
         [IO.File]::WriteAllText($config, @"
 version: 1
@@ -235,6 +233,12 @@ dns:
     - upstream: lab
 "@)
         $service = Start-Fixture -Binary $proxy -Arguments $serviceArgs -Ready 'proxyd ready'
+        # Start the original DNS endpoints after Proxy's startup port check.
+        $dnsEndpoints = if ($IPv4Only) { @($dns4) } else { @($dns4, $dns6) }
+        foreach ($endpoint in $dnsEndpoints) {
+            $env:PROXY_M3_DNS_FIXTURE = $endpoint
+            $null = Start-Fixture -Binary $fixture -Arguments $dnsFixtureArgs -Ready 'DNS fixture ready'
+        }
         Probe-DNS $dnsClient $dns4 $upstream
         Probe-DNS $dnsClient $dns6 $upstream
         Probe-DNS $proxy $dns4 $dns4
@@ -261,8 +265,12 @@ dns:
         $env:GOARCH = $oldGOARCH
         $env:PROXY_M3_DNS_FIXTURE = $oldDNSFixture
         Pop-Location
-        Get-ChildItem -LiteralPath $lab -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
-        Remove-Item -LiteralPath $lab
+        $labPath = (Resolve-Path -LiteralPath $lab).Path
+        if ((Split-Path -Parent $labPath) -ne $tempRoot -or
+            (Split-Path -Leaf $labPath) -notmatch '^proxy-windivert-[0-9a-f-]{36}$') {
+            throw "Unexpected WinDivert lab directory: $labPath"
+        }
+        Remove-Item -LiteralPath $labPath -Recurse
     }
 } catch {
     Write-Host ($_ | Out-String)
