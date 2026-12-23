@@ -41,6 +41,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 全局或网关接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
 - DNS 引擎：支持 `udp`、`tcp`、`doh`、`doh3`、`dot`、`doq` 与 `system` 上游。支持 `domain`、`domain_suffix` 与 `geosite` 规则分流。包含配置期与运行期依赖循环检测；内置 ARC/LRU 缓存、Serve-Stale 过期可用、冷未命中 SingleFlight 并发合并、`negative_ttl` 负缓存兜底、`system` 上游签名隔离缓存及本地持久化。
 - 出站与路由：出站支持 `direct`、`socks5`（含 UDP ASSOCIATE）与 `http`。路由规则支持按 `cidr`、`geoip`、`port` 与 `network` 匹配；`direct` 直连 TCP 默认启用连接级 IPv6→IPv4 Happy Eyeballs 错峰竞速回退（结合内置 DNS 关联与按需 `A` 记录补查，并发起路由一致性校验），`direct` 直连 UDP 按客户端源端点复用未连接套接字实现 Full-Cone NAT（保留一致的外部端口映射并接收任意对端打洞回包）。
+- 基础设施和 bootstrap 解析并发查询 A、AAAA，保留可用地址族的结果。普通 UDP/TCP DNS 与经代理的 DoH 将解析和多地址尝试计入上游总超时，并为后续地址预留时间。
 - 运维与状态：支持配置热重载（`proxy reload`），进程退出时自动清理路由与防火墙规则，支持分级日志（`debug` / `info` / `warn` / `error`）、内置内存日志缓冲区（`proxy logs -f`）与可选 Web 控制台（`web.enabled`，支持临时切换运行级别）。
 
 ## 工作原理
@@ -91,7 +92,8 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 规则按配置顺序依次匹配：`cidr`（IP 或网段）、`geoip`（国家代码库）、`port`（目标端口）、`network`（协议类型）。
 - 未命中的流量由末尾未设条件的默认规则处理。
 - 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
-- UDP 发送队列按缓冲区容量分档，直连与代理共享 8 MiB 预算，含正在发送的包。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。超预算丢包已包含在总丢包数中。
+- UDP 发送队列按缓冲区容量分档，直连与代理共享 8 MiB 预算，含正在发送的包。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。队列超预算丢包已包含在用户态总丢包数中。内核和捕获层各自计数，支持时提供相应字段。
+- UDP 热重载按当前规则决定直连或代理。已有 SOCKS5 会话匹配同一流且仍走代理时，会沿用建立时的代理，回收后重建或新流使用当前配置。全局和网关接管的上游地址与防回环规则变化仍须重启。
 - DNS 过期缓存的后台刷新对同一键合并，最多并发 16 个。满载时仍返回允许使用的过期答案，后续命中可重试。清空缓存和重载后，旧请求不能回填；磁盘缓存删除失败会单独报错。
 - DNS 配置和使用的出站配置相同时，重载保留当前内存缓存。DNS 未使用 GeoSite 规则时，GeoSite 更新会保留全部 DNS 缓存。DNS 使用 GeoSite 规则时，更新或热重载按实际加载的 DAT 内容检查每个域名的上游及其 DNS 依赖，只让解析路径变化或无法验证的条目失效。日志记录此次保留和移除的条数。
 - 启动时仅恢复策略标识匹配且仍在有效期或 Serve-Stale 宽限期内的持久缓存。启用了 GeoSite 规则的旧版快照缺少内容标识，首次升级需要重新解析这些记录。
@@ -329,13 +331,19 @@ dns:
 | `proxy capture sniff` | `--duration 10s --filter <expr>` | （Windows）限时加载驱动抓包并统计数量 |
 | `proxy capture-cleanup` | 无 | （Linux）清理当前网络命名空间残留的接管规则 |
 
+Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录的 `WinDivert64.sys`，以及 `sc.exe qc WinDivert` 显示的已注册驱动路径。已有服务登记时，WinDivert 会尝试启动该服务。
+
 ### Web 控制台
 
 在配置文件中启用 `web.enabled: true`（或指定 `web.listen`）后，可通过浏览器访问控制台（默认 `http://127.0.0.1:9100`）：
 - 实时查看当前驱动/模式、活动连接（含还原后的真实源地址）与 UDP 会话统计；
 - 查看 DNS 命中率、缓存条目数、累计平均处理延迟（总体及过期缓存命中、有效缓存命中、上游查询、查询失败各分类耗时，按 `µs`/`ms`/`s` 自适应展示）、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
 - 查看分级滚动内存日志（支持关键词搜索与按级别筛选），并支持在页面中**临时切换运行期日志级别**（如临时开启 `debug` 排查 TCP/UDP 分流与 DNS 解析路径）；临时调整仅在当前运行期生效，不回写配置文件，点击“恢复默认”、执行重载配置（`Reload`）或重启服务后将自动恢复为配置默认级别；
-- 支持一键触发配置重载（Reload）或清空 DNS 缓存（Flush）。概览显示 UDP 发送队列用量和超预算丢包数，连接表按 ID 增量更新。刷新失败会标明数据已过期及上次更新时间，恢复后提示自动消失。
+- 默认进入「总览」，查看 TCP 活跃连接和上限、UDP 活跃会话、DNS 命中分布与连接表。侧栏可进入「性能」「异常」及「日志」。
+- 「性能」展示 Proxy 进程 CPU 占用率、常驻内存、Go 堆使用量与协程数。CPU 按整机逻辑处理器总容量为 100% 计算。常驻内存已包含 Go 堆的驻留部分。CPU 和常驻内存趋势在当前浏览器标签页保留最近 5 分钟，服务重启后重新绘制。
+- 「异常」展示 TCP 拒绝和故障分类、UDP 丢包和收发错误、DNS 查询失败，以及 UDP 发送队列的实时用量与预算。计数从本次服务启动时累计，热重载保留，重启重新计数。CLI 可用 `proxy status --json` 查看 TCP/UDP 分类，DNS 失败计数可用 `proxy dns status --json` 查看。
+- 数据页每 2 秒刷新当前可见页面，支持手动刷新、配置重载和清空 DNS 缓存。刷新失败时保留上次成功数据并标明过期时间。状态接口为 `GET /api/overview`、`GET /api/performance` 和 `GET /api/errors`，共用控制台监听地址。
+- 验证可运行 `go test ./internal/dnsengine ./internal/session ./internal/core ./internal/web` 和 `node --test internal/web/overview.test.cjs`。透明接管仍需在对应系统上执行平台验收。
 
 ## 系统服务
 
@@ -381,7 +389,7 @@ dns:
 - Windows：
   - `scripts/windows/m1-windows.ps1`：编译并验证回环转发与服务启停。
   - `scripts/windows/windivert-smoke-windows.ps1`：驱动加载、抓包与卸载测试。
-  - `scripts/windows/windivert-relay-smoke-windows.ps1`：TCP/UDP 重定向与断网恢复测试。
+  - `scripts/windows/windivert-relay-smoke-windows.ps1`：在管理员 PowerShell 中验证限定应用的双栈 TCP/UDP 转发、退出恢复及 DNS 53 接管。DNS 阶段需要 53 端口在 Proxy 启动前空闲。
   - `scripts/windows/manual-global-test-windows.ps1`：公网分流与 DNS 缓存测试。
   - `scripts/windows/gateway-windows.ps1`：Windows 移动热点/网关模式（`scope: gateway`）驱动接管与本机自捕获测试。
   - `scripts/windows/throughput-windows.ps1`：Windows 双栈与 WinDivert 吞吐测速与 CPU/RSS 采集。
