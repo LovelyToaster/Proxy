@@ -12,8 +12,8 @@ func TestSendBudget(t *testing.T) {
 		m := NewUDP(func(netip.AddrPort) (Route, error) { return Route{Outbound: config.Outbound{Type: kind}}, nil })
 		q := make(chan udpPacket, queueSize)
 		peer := netip.MustParseAddrPort("127.0.0.1:1234")
-		m.directSessions[directKey{peer: peer}] = &directAssociation{q}
-		m.sessions[flow{peer: peer, target: peer}] = &association{q}
+		m.directSessions[directKey{peer: peer}] = &association{packets: q}
+		m.sessions[flow{peer: peer, target: peer}] = &association{packets: q}
 		for _, n := range []int{0, 1, 64, 65, 1200, 1281, 1536, 4096, 65535} {
 			m.submit(nil, peer, peer, make([]byte, n))
 			if len(q) != 1 {
@@ -32,7 +32,7 @@ func TestSendBudget(t *testing.T) {
 			m.submit(nil, peer, peer, make([]byte, 64))
 		}
 		m.submit(nil, peer, peer, make([]byte, 64))
-		if len(q) != queueSize || m.pendingBytes.Load() != queueSize*64 || m.dropped.Load() != 1 {
+		if len(q) != queueSize || m.pendingBytes.Load() != queueSize*64 || m.Stats().Dropped != 1 || m.Stats().Drops.QueueFull != 1 {
 			t.Fatal("full queue accounting")
 		}
 		for len(q) > 0 {

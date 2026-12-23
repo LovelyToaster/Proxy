@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"proxy.local/m0/internal/capture"
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/outbound"
 )
 
@@ -20,13 +22,34 @@ const (
 )
 
 type Route struct {
-	Name     string
-	Outbound config.Outbound
-	Dialer   net.Dialer
-	Network  config.Network
+	Selected   string
+	Generation uint64
+	Name       string
+	Outbound   config.Outbound
+	Dialer     net.Dialer
+	Network    config.Network
+}
+
+type Drops struct {
+	InvalidInput uint64 `json:"invalid_input"`
+	NoRoute      uint64 `json:"no_route"`
+	SessionLimit uint64 `json:"session_limit"`
+	QueueFull    uint64 `json:"queue_full"`
+	Budget       uint64 `json:"budget"`
+	SessionExit  uint64 `json:"session_exit"`
+}
+
+type Failures struct {
+	Open       uint64 `json:"open"`
+	ReplySetup uint64 `json:"reply_setup"`
+	Send       uint64 `json:"send"`
+	Receive    uint64 `json:"receive"`
+	ReplyWrite uint64 `json:"reply_write"`
 }
 
 type Stats struct {
+	Drops          Drops             `json:"drops"`
+	Failures       Failures          `json:"failures"`
 	PendingBytes   int64             `json:"pending_bytes"`
 	PendingLimit   int64             `json:"pending_limit"`
 	BudgetDropped  uint64            `json:"budget_dropped"`
@@ -39,18 +62,27 @@ type Stats struct {
 }
 
 type UDP struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	resolve        func(netip.AddrPort) (Route, error)
-	mu             sync.Mutex
-	sessions       map[flow]*association
-	directSessions map[directKey]*directAssociation
-	opened         map[string]uint64
-	pendingBytes   atomic.Int64
-	budgetDropped  atomic.Uint64
-	dropped        atomic.Uint64
-	failed         atomic.Uint64
-	workers        sync.WaitGroup
+	ctx               context.Context
+	cancel            context.CancelFunc
+	resolve           func(netip.AddrPort) (Route, error)
+	mu                sync.Mutex
+	sessions          map[flow]*association
+	directSessions    map[directKey]*association
+	opened            map[string]uint64
+	pendingBytes      atomic.Int64
+	invalidInput      atomic.Uint64
+	noRoute           atomic.Uint64
+	sessionLimit      atomic.Uint64
+	queueFull         atomic.Uint64
+	budgetDropped     atomic.Uint64
+	sessionExit       atomic.Uint64
+	openFailure       atomic.Uint64
+	replySetupFailure atomic.Uint64
+	sendFailure       atomic.Uint64
+	receiveFailure    atomic.Uint64
+	replyWriteFailure atomic.Uint64
+	failed            atomic.Uint64
+	workers           sync.WaitGroup
 }
 
 type flow struct {
@@ -80,11 +112,9 @@ var udpBufPool = sync.Pool{
 }
 
 type association struct {
-	packets chan udpPacket
-}
-
-type directAssociation struct {
-	packets chan udpPacket
+	packets    chan udpPacket
+	outbound   string
+	generation uint64
 }
 
 func NewUDP(resolve func(netip.AddrPort) (Route, error)) *UDP {
@@ -94,7 +124,7 @@ func NewUDP(resolve func(netip.AddrPort) (Route, error)) *UDP {
 		cancel:         cancel,
 		resolve:        resolve,
 		sessions:       make(map[flow]*association),
-		directSessions: make(map[directKey]*directAssociation),
+		directSessions: make(map[directKey]*association),
 		opened:         make(map[string]uint64),
 	}
 }
@@ -104,7 +134,7 @@ func (m *UDP) Serve(listener *capture.PacketListener, intercept func([]byte, net
 	for {
 		n, peer, target, err := listener.ReadPacket(payload)
 		if errors.Is(err, capture.ErrInvalidDatagram) {
-			m.dropped.Add(1)
+			m.invalidInput.Add(1)
 			continue
 		}
 		if err != nil {
@@ -130,10 +160,17 @@ func (m *UDP) Stats() Stats {
 	for name, n := range m.opened {
 		opened[name] = n
 	}
+	drops := Drops{
+		InvalidInput: m.invalidInput.Load(), NoRoute: m.noRoute.Load(), SessionLimit: m.sessionLimit.Load(),
+		QueueFull: m.queueFull.Load(), Budget: m.budgetDropped.Load(), SessionExit: m.sessionExit.Load(),
+	}
 	return Stats{
+		Drops:        drops,
+		Failures:     Failures{Open: m.openFailure.Load(), ReplySetup: m.replySetupFailure.Load(), Send: m.sendFailure.Load(), Receive: m.receiveFailure.Load(), ReplyWrite: m.replyWriteFailure.Load()},
 		PendingBytes: m.pendingBytes.Load(), PendingLimit: maxPendingBytes,
-		BudgetDropped: m.budgetDropped.Load(), Active: len(m.sessions) + len(m.directSessions),
-		Dropped: m.dropped.Load(), Failed: m.failed.Load(), Opened: opened,
+		BudgetDropped: drops.Budget, Active: len(m.sessions) + len(m.directSessions),
+		Dropped: drops.InvalidInput + drops.NoRoute + drops.SessionLimit + drops.QueueFull + drops.Budget + drops.SessionExit,
+		Failed:  m.failed.Load(), Opened: opened,
 	}
 }
 
@@ -141,7 +178,7 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 	target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
 	route, err := m.resolve(target)
 	if err != nil {
-		m.dropped.Add(1)
+		m.noRoute.Add(1)
 		m.failed.Add(1)
 		return
 	}
@@ -151,39 +188,43 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 	class := sendClass(len(payload))
 	if m.pendingBytes.Load()+int64(class.size) > maxPendingBytes {
 		m.budgetDropped.Add(1)
-		m.dropped.Add(1)
 		return
 	}
-	var packets chan udpPacket
+	var selected *association
 	if route.Outbound.Type == "direct" {
 		k := directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}
 		a := m.directSessions[k]
 		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-			a = &directAssociation{packets: make(chan udpPacket, queueSize)}
+			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
 			m.directSessions[k] = a
 			// Only the new worker needs a heap-backed copy of the route.
 			initial := route
 			m.workers.Go(func() { m.runDirect(k, a, initial) })
 		}
-		if a != nil {
-			packets = a.packets
-		}
+		selected = a
 	} else {
 		k := flow{listener: listener, peer: peer, target: target}
 		a := m.sessions[k]
 		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-			a = &association{packets: make(chan udpPacket, queueSize)}
+			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
 			m.sessions[k] = a
 			initial := route
 			m.workers.Go(func() { m.run(k, a, initial) })
 		}
-		if a != nil {
-			packets = a.packets
-		}
+		selected = a
 	}
-	if packets == nil || len(packets) == cap(packets) {
-		m.dropped.Add(1)
+	if selected == nil {
+		m.sessionLimit.Add(1)
 		return
+	}
+	packets := selected.packets
+	if len(packets) == cap(packets) {
+		m.queueFull.Add(1)
+		return
+	}
+	if logging.Default.Enabled(m.ctx, slog.LevelDebug) {
+		logging.Debugf("UDP enqueue %s: rule=%s selected=%s generation=%d actual=%s generation=%d",
+			target, route.Selected, route.Name, route.Generation, selected.outbound, selected.generation)
 	}
 	m.pendingBytes.Add(int64(class.size))
 	buf := class.pool.Get().(*[]byte)
@@ -191,7 +232,7 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 	packets <- udpPacket{buf: buf, data: (*buf)[:n], target: target}
 }
 
-func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) {
+func (m *UDP) runDirect(key directKey, session *association, route Route) {
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -199,12 +240,13 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 		close(session.packets)
 		for pending := range session.packets {
 			m.release(pending)
-			m.dropped.Add(1)
+			m.sessionExit.Add(1)
 		}
 	}()
 	conn, err := outbound.ListenDirectUDP(m.ctx, route.Dialer, key.v6)
 	if err != nil {
 		m.failed.Add(1)
+		m.recordFailure(&m.openFailure, err)
 		return
 	}
 	defer conn.Close()
@@ -247,6 +289,10 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 		for {
 			n, remote, err := conn.ReadFromUDPAddrPort(payload)
 			if err != nil {
+				var timeout net.Error
+				if !errors.As(err, &timeout) || !timeout.Timeout() {
+					m.recordFailure(&m.receiveFailure, err)
+				}
 				return
 			}
 			remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
@@ -254,6 +300,7 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 				closeLast()
 				reply, err := key.listener.Reply(key.peer, remote)
 				if err != nil {
+					m.recordFailure(&m.replySetupFailure, err)
 					if errors.Is(err, net.ErrClosed) {
 						return
 					}
@@ -263,6 +310,7 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 				lastReply = reply
 			}
 			if err := lastReply.Write(payload[:n]); err != nil {
+				m.recordFailure(&m.replyWriteFailure, err)
 				closeLast()
 				if errors.Is(err, net.ErrClosed) {
 					return
@@ -285,6 +333,7 @@ func (m *UDP) runDirect(key directKey, session *directAssociation, route Route) 
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
+				m.recordFailure(&m.sendFailure, err)
 				if m.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
 				}
@@ -303,18 +352,20 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		close(session.packets)
 		for pending := range session.packets {
 			m.release(pending)
-			m.dropped.Add(1)
+			m.sessionExit.Add(1)
 		}
 	}()
 	conn, err := outbound.DialUDP(m.ctx, route.Dialer, route.Outbound, key.target, route.Network.ConnectTimeout)
 	if err != nil {
 		m.failed.Add(1)
+		m.recordFailure(&m.openFailure, err)
 		return
 	}
 	defer conn.Close()
 	reply, err := key.listener.Reply(key.peer, key.target)
 	if err != nil {
 		m.failed.Add(1)
+		m.recordFailure(&m.replySetupFailure, err)
 		return
 	}
 	defer reply.Close()
@@ -347,9 +398,14 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		for {
 			n, err := conn.Read(payload)
 			if err != nil {
+				var timeout net.Error
+				if !errors.As(err, &timeout) || !timeout.Timeout() {
+					m.recordFailure(&m.receiveFailure, err)
+				}
 				return
 			}
 			if err := reply.Write(payload[:n]); err != nil {
+				m.recordFailure(&m.replyWriteFailure, err)
 				return
 			}
 			touch()
@@ -368,9 +424,16 @@ func (m *UDP) run(key flow, session *association, route Route) {
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
+				m.recordFailure(&m.sendFailure, err)
 				return
 			}
 			touch()
 		}
+	}
+}
+
+func (m *UDP) recordFailure(counter *atomic.Uint64, err error) {
+	if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+		counter.Add(1)
 	}
 }

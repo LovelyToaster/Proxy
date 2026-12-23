@@ -16,8 +16,8 @@ func BenchmarkUDPExistingSession(b *testing.B) {
 			defer m.Close()
 			peer := netip.MustParseAddrPort("127.0.0.1:1234")
 			q := make(chan udpPacket, queueSize)
-			m.directSessions[directKey{peer: peer}] = &directAssociation{q}
-			m.sessions[flow{peer: peer, target: peer}] = &association{q}
+			m.directSessions[directKey{peer: peer}] = &association{packets: q}
+			m.sessions[flow{peer: peer, target: peer}] = &association{packets: q}
 			payload := make([]byte, 1200)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -27,7 +27,7 @@ func BenchmarkUDPExistingSession(b *testing.B) {
 				}
 				m.release(<-q)
 			}
-			if m.pendingBytes.Load() != 0 || m.dropped.Load() != 0 {
+			if m.pendingBytes.Load() != 0 || m.budgetDropped.Load() != 0 || m.queueFull.Load() != 0 {
 				b.Fatal("queue accounting")
 			}
 		})
