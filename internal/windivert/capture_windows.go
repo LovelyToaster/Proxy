@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/selfsocket"
 )
 
@@ -42,22 +44,14 @@ type udpFlow struct {
 	source     netip.AddrPort
 	lastTarget netip.AddrPort
 	cookie     uint64
-	template   []byte
+	template   udpHeaderTemplate
 	address    [10]uint64
 	seen       time.Time
 	external   bool
 }
 type datagram struct {
-	buf          *[]byte
-	payload      []byte
+	buf          packetbuf.Buffer
 	peer, target netip.AddrPort
-}
-
-var divertUDPPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 65535)
-		return &b
-	},
 }
 
 var udpTokenSequence atomic.Uint64
@@ -270,9 +264,7 @@ func (g *Capture) Close() error {
 		}
 		<-g.reaped
 		for packet := range g.packets {
-			if packet.buf != nil {
-				divertUDPPool.Put(packet.buf)
-			}
+			packet.buf.Release()
 		}
 		for _, packet := range g.fragments.Drain() {
 			if err := g.send(packet.data, &packet.address, false); err != nil {
@@ -317,6 +309,8 @@ func (g *Capture) send(data []byte, address *[10]uint64, modified bool) error {
 	}
 	var sent uint32
 	ok, _, err := g.lib.send.Call(g.handle, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), uintptr(unsafe.Pointer(&sent)), uintptr(unsafe.Pointer(address)))
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(address)
 	if ok == 0 {
 		return fmt.Errorf("WinDivertSend: %w", err)
 	}
@@ -712,15 +706,14 @@ func (g *Capture) queueUDP(p packet, address [10]uint64, external bool) bool {
 	}
 	flow.lastTarget = p.target
 	flow.seen = time.Now()
-	flow.template = append(flow.template[:0], p.data[:p.payload]...)
+	flow.template = makeUDPHeaderTemplate(p.data, p.source.Addr().Is6())
 	flow.address = address
 	flow.external = external
-	bufPtr := divertUDPPool.Get().(*[]byte)
-	n := copy(*bufPtr, p.data[p.payload:])
+	pkt := packetbuf.CopyWithHeadroom(p.data[p.payload:], packetbuf.SOCKS5Headroom)
 	select {
-	case g.packets <- datagram{buf: bufPtr, payload: (*bufPtr)[:n], peer: tokenPeer(flow.cookie), target: p.target}:
+	case g.packets <- datagram{buf: pkt, peer: tokenPeer(flow.cookie), target: p.target}:
 	default:
-		divertUDPPool.Put(bufPtr)
+		pkt.Release()
 		g.drops.Add(1)
 	}
 	return true
@@ -731,17 +724,22 @@ func (g *Capture) ReadPacket(data []byte) (int, netip.AddrPort, netip.AddrPort, 
 	if !ok {
 		return 0, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
 	}
-	if len(p.payload) > len(data) {
-		if p.buf != nil {
-			divertUDPPool.Put(p.buf)
-		}
+	defer p.buf.Release()
+	if p.buf.Len() > len(data) {
 		return 0, netip.AddrPort{}, netip.AddrPort{}, errors.New("captured UDP payload too large")
 	}
-	copied := copy(data, p.payload)
-	if p.buf != nil {
-		divertUDPPool.Put(p.buf)
-	}
+	copied := copy(data, p.buf.Bytes())
 	return copied, p.peer, p.target, nil
+}
+
+// ReadOwnedPacket receives a captured UDP datagram along with ownership of its pooled buffer.
+// The caller becomes the sole owner and must call Release on the returned buffer.
+func (g *Capture) ReadOwnedPacket() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error) {
+	p, ok := <-g.packets
+	if !ok {
+		return packetbuf.Buffer{}, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
+	}
+	return p.buf, p.peer, p.target, nil
 }
 
 func (g *Capture) ReplyPacket(peer netip.AddrPort, payload []byte) error {
@@ -766,8 +764,7 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 		g.mu.Unlock()
 		return errors.New("expired UDP flow token")
 	}
-	tplPtr := divertUDPPool.Get().(*[]byte)
-	tn := copy(*tplPtr, flow.template)
+	tpl := flow.template
 	address, source := returnAddress(flow.address), flow.source
 	if flow.external {
 		address = externalReplyAddress(source.Addr().Is6())
@@ -777,12 +774,12 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 	}
 	flow.seen = time.Now()
 	g.mu.Unlock()
-	data, err := udpResponse((*tplPtr)[:tn], from, source, payload)
-	divertUDPPool.Put(tplPtr)
+	buf, err := buildUDPResponse(tpl, from, source, payload)
 	if err != nil {
 		return err
 	}
-	return g.send(data, &address, true)
+	defer buf.Release()
+	return g.send(buf.Bytes(), &address, true)
 }
 
 func resolveInterfaceIndexes(names []string) ([]uint32, error) {

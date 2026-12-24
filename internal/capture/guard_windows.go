@@ -9,6 +9,7 @@ import (
 
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/windivert"
 )
 
@@ -173,6 +174,10 @@ func (g *Guard) udpDrops() (uint64, error) {
 	return backend.UDPDrops()
 }
 
+type ownedPacketBackend interface {
+	ReadOwnedPacket() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error)
+}
+
 func (g *Guard) readPacket(data []byte) (int, netip.AddrPort, netip.AddrPort, error) {
 	for {
 		backend, changed := g.snapshot()
@@ -185,6 +190,43 @@ func (g *Guard) readPacket(data []byte) (int, netip.AddrPort, netip.AddrPort, er
 		select {
 		case <-g.done:
 			return 0, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
+		case <-changed:
+		}
+	}
+}
+
+func (g *Guard) readOwnedPacket() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error) {
+	for {
+		backend, changed := g.snapshot()
+		if backend != nil {
+			if owned, ok := backend.(ownedPacketBackend); ok {
+				buf, peer, target, err := owned.ReadOwnedPacket()
+				if !errors.Is(err, net.ErrClosed) {
+					if err != nil {
+						buf.Release()
+						return packetbuf.Buffer{}, peer, target, err
+					}
+					return buf, peer, target, nil
+				}
+				buf.Release()
+			} else {
+				tmp := packetbuf.Get(65535)
+				n, peer, target, err := backend.ReadPacket(tmp.Bytes())
+				if !errors.Is(err, net.ErrClosed) {
+					if err != nil {
+						tmp.Release()
+						return packetbuf.Buffer{}, peer, target, err
+					}
+					buf := packetbuf.CopyWithHeadroom(tmp.Bytes()[:n], packetbuf.SOCKS5Headroom)
+					tmp.Release()
+					return buf, peer, target, nil
+				}
+				tmp.Release()
+			}
+		}
+		select {
+		case <-g.done:
+			return packetbuf.Buffer{}, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
 		case <-changed:
 		}
 	}

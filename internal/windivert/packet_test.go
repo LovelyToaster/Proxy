@@ -1,12 +1,15 @@
 package windivert
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/packetbuf"
 )
 
 func TestPacketRewriteAndBounds(t *testing.T) {
@@ -230,5 +233,135 @@ func TestIncrementalTCPChecksum(t *testing.T) {
 		if gotTCP != wantTCP {
 			t.Fatalf("TCP checksum mismatch (ipv6=%v): got %#x want %#x", ipv6, gotTCP, wantTCP)
 		}
+	}
+}
+
+func TestBuildUDPResponseMatchesLegacyAndClearsResidue(t *testing.T) {
+	var gets, puts atomic.Int64
+	restore := packetbuf.SetTestHooks(
+		func(int) { gets.Add(1) },
+		func(raw []byte) {
+			puts.Add(1)
+			for i := range raw {
+				raw[i] = 0xFF
+			}
+		},
+	)
+	defer restore()
+
+	for _, ipv6 := range []bool{false, true} {
+		hdr := 20
+		src := netip.MustParseAddrPort("198.51.100.10:443")
+		dst := netip.MustParseAddrPort("192.168.137.50:51234")
+		if ipv6 {
+			hdr = 40
+			src = netip.MustParseAddrPort("[2001:db8::10]:443")
+			dst = netip.MustParseAddrPort("[fd00::50]:51234")
+		}
+		rawTpl := make([]byte, hdr+8)
+		if ipv6 {
+			rawTpl[0], rawTpl[1], rawTpl[6], rawTpl[7] = 0x6a, 0xb0, 17, 64
+		} else {
+			rawTpl[0], rawTpl[1], rawTpl[8], rawTpl[9] = 0x45, 0x2e, 64, 17
+		}
+		tpl := makeUDPHeaderTemplate(rawTpl, ipv6)
+
+		// Alternate sizes repeatedly so pooled buffers are reused after being poisoned with 0xFF.
+		sizes := []int{0, 1, 128, 1200, 8192, 128, 0, 65507, 1200}
+		for _, size := range sizes {
+			payload := make([]byte, size)
+			for i := range payload {
+				payload[i] = byte(i*13 + 5)
+			}
+			want, err := udpResponse(rawTpl, src, dst, payload)
+			if err != nil {
+				t.Fatalf("legacy udpResponse ipv6=%v size=%d: %v", ipv6, size, err)
+			}
+			gotBuf, err := buildUDPResponse(tpl, src, dst, payload)
+			if err != nil {
+				t.Fatalf("buildUDPResponse ipv6=%v size=%d: %v", ipv6, size, err)
+			}
+			if !bytes.Equal(gotBuf.Bytes(), want) {
+				gotBuf.Release()
+				t.Fatalf("mismatch ipv6=%v size=%d", ipv6, size)
+			}
+			gotBuf.Release()
+		}
+
+		// Oversized payload and invalid template must error without leaking.
+		if _, err := buildUDPResponse(tpl, src, dst, make([]byte, 65508)); err == nil {
+			t.Fatalf("expected error for oversized payload ipv6=%v", ipv6)
+		}
+		if _, err := buildUDPResponse(udpHeaderTemplate{}, src, dst, []byte("x")); err == nil {
+			t.Fatalf("expected error for invalid template ipv6=%v", ipv6)
+		}
+	}
+
+	// Mismatched IPv4 template with IPv6 source must fail.
+	v4Tpl := makeUDPHeaderTemplate(make([]byte, 20), false)
+	if _, err := buildUDPResponse(v4Tpl, netip.MustParseAddrPort("[2001:db8::1]:443"), netip.MustParseAddrPort("[::1]:5000"), []byte("x")); err == nil {
+		t.Fatal("expected error for IPv4 template with IPv6 source")
+	}
+	if gets.Load() != puts.Load() {
+		t.Fatalf("buffer leak: gets=%d puts=%d", gets.Load(), puts.Load())
+	}
+}
+
+func BenchmarkUDPResponse(b *testing.B) {
+	for _, ipv6 := range []bool{false, true} {
+		family := "ipv4"
+		hdr := 20
+		src := netip.MustParseAddrPort("198.51.100.10:443")
+		dst := netip.MustParseAddrPort("127.0.0.1:40000")
+		if ipv6 {
+			family = "ipv6"
+			hdr = 40
+			src = netip.MustParseAddrPort("[2001:db8::10]:443")
+			dst = netip.MustParseAddrPort("[::1]:40000")
+		}
+		template := make([]byte, hdr+8)
+		if ipv6 {
+			template[0], template[1], template[6], template[7] = 0x62, 0x40, 17, 64
+		} else {
+			template[0], template[1], template[8], template[9] = 0x45, 0x28, 64, 17
+		}
+		tpl := makeUDPHeaderTemplate(template, ipv6)
+		for _, size := range []int{128, 1200, 8192} {
+			payload := make([]byte, size)
+			payload[size-1] = 0x5a
+			b.Run(family+"/"+sizeName(size), func(b *testing.B) {
+				// Warm up the target pool class.
+				warm, err := buildUDPResponse(tpl, src, dst, payload)
+				if err != nil {
+					b.Fatal(err)
+				}
+				warm.Release()
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				for b.Loop() {
+					buf, err := buildUDPResponse(tpl, src, dst, payload)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if buf.Len() != hdr+8+size {
+						b.Fatalf("len=%d", buf.Len())
+					}
+					buf.Release()
+				}
+			})
+		}
+	}
+}
+
+func sizeName(n int) string {
+	switch n {
+	case 128:
+		return "128B"
+	case 1200:
+		return "1200B"
+	case 8192:
+		return "8192B"
+	default:
+		return "custom"
 	}
 }

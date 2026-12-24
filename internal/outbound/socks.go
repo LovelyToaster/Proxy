@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/selfsocket"
 )
 
@@ -221,6 +222,23 @@ func (s *socksUDP) Write(payload []byte) (int, error) {
 		return 0, err
 	}
 	return len(payload), nil
+}
+
+// WritePacket encapsulates the SOCKS5 UDP header directly into buf's in-class headroom
+// when space permits, avoiding an extra copy and pool borrow. When headroom is insufficient,
+// it falls back to Write without modifying the buffer's size class or ownership.
+func (s *socksUDP) WritePacket(buf packetbuf.Buffer) (int, error) {
+	payloadLen := buf.Len()
+	if payloadLen+len(s.header) > 65507 {
+		return 0, errors.New("SOCKS5 UDP datagram too large")
+	}
+	if wire, ok := buf.Prepend(s.header); ok {
+		if _, err := s.Conn.Write(wire); err != nil {
+			return 0, err
+		}
+		return payloadLen, nil
+	}
+	return s.Write(buf.Bytes())
 }
 
 func (s *socksUDP) Read(p []byte) (int, error) {

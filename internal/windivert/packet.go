@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+
+	"proxy.local/m0/internal/packetbuf"
 )
 
 var errPacket = errors.New("unsupported or malformed diverted packet")
@@ -135,27 +137,86 @@ func parseTransport(n networkPacket) (packet, error) {
 	return p, nil
 }
 
-func udpResponse(template []byte, source, target netip.AddrPort, payload []byte) ([]byte, error) {
+type udpHeaderTemplate struct {
+	ipv6  bool
+	b0    byte
+	b1    byte
+	valid bool
+}
+
+func makeUDPHeaderTemplate(raw []byte, ipv6 bool) udpHeaderTemplate {
+	if ipv6 {
+		if len(raw) < 40 {
+			return udpHeaderTemplate{}
+		}
+		return udpHeaderTemplate{ipv6: true, b0: raw[0], b1: raw[1], valid: true}
+	}
+	if len(raw) < 20 {
+		return udpHeaderTemplate{}
+	}
+	return udpHeaderTemplate{ipv6: false, b0: raw[0], b1: raw[1], valid: true}
+}
+
+func writeUDPResponse(dst []byte, tpl udpHeaderTemplate, source, target netip.AddrPort, payload []byte) ([]byte, error) {
+	is6 := source.Addr().Is6()
 	header := 20
-	if source.Addr().Is6() {
+	if is6 {
 		header = 40
 	}
-	if len(payload) > 65507 || len(template) < header {
+	if len(payload) > 65507 || !tpl.valid || (is6 && !tpl.ipv6) {
 		return nil, errPacket
 	}
-	data := make([]byte, header+8+len(payload))
+	total := header + 8 + len(payload)
+	if len(dst) < total {
+		return nil, errPacket
+	}
+	data := dst[:total]
+	// Clear every header byte (IP ID/flags/checksum, IPv6 flow label, UDP checksum)
+	// so pooled buffers never retain residue from previous packets.
+	clear(data[:header+8])
 	if header == 20 {
-		data[0], data[1], data[8], data[9] = 0x45, template[1], 64, 17
-		binary.BigEndian.PutUint16(data[2:], uint16(len(data)))
+		data[0], data[1], data[8], data[9] = 0x45, tpl.b1, 64, 17
+		binary.BigEndian.PutUint16(data[2:], uint16(total))
 	} else {
-		data[0], data[1], data[6], data[7] = 0x60|template[0]&15, template[1]&0xf0, 17, 64
-		binary.BigEndian.PutUint16(data[4:], uint16(len(data)-40))
+		data[0], data[1], data[6], data[7] = 0x60|(tpl.b0&15), tpl.b1&0xf0, 17, 64
+		binary.BigEndian.PutUint16(data[4:], uint16(total-40))
 	}
 	p := packet{data: data, offset: header}
 	p.rewrite(source, target)
 	binary.BigEndian.PutUint16(data[header+4:], uint16(8+len(payload)))
 	copy(data[header+8:], payload)
 	return data, nil
+}
+
+func buildUDPResponse(tpl udpHeaderTemplate, source, target netip.AddrPort, payload []byte) (packetbuf.Buffer, error) {
+	is6 := source.Addr().Is6()
+	header := 20
+	if is6 {
+		header = 40
+	}
+	if len(payload) > 65507 || !tpl.valid || (is6 && !tpl.ipv6) {
+		return packetbuf.Buffer{}, errPacket
+	}
+	buf := packetbuf.Get(header + 8 + len(payload))
+	if _, err := writeUDPResponse(buf.Bytes(), tpl, source, target, payload); err != nil {
+		buf.Release()
+		return packetbuf.Buffer{}, err
+	}
+	return buf, nil
+}
+
+func udpResponse(template []byte, source, target netip.AddrPort, payload []byte) ([]byte, error) {
+	is6 := source.Addr().Is6()
+	header := 20
+	if is6 {
+		header = 40
+	}
+	if len(payload) > 65507 || len(template) < header {
+		return nil, errPacket
+	}
+	data := make([]byte, header+8+len(payload))
+	tpl := udpHeaderTemplate{ipv6: is6, b0: template[0], b1: template[1], valid: true}
+	return writeUDPResponse(data, tpl, source, target, payload)
 }
 
 func (p packet) rewrite(source, target netip.AddrPort) {

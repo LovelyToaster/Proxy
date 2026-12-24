@@ -102,7 +102,7 @@ func GuardPackets(guard *Guard, c config.Capture) *PacketListener {
 		return nil
 	}
 	return &PacketListener{
-		Transparent: true, ReadPacket: guard.readPacket, CaptureDrops: guard.udpDrops,
+		Transparent: true, ReadPacket: guard.readPacket, ReadOwnedPacket: guard.readOwnedPacket, CaptureDrops: guard.udpDrops,
 		closePacket: func() error { return nil },
 		Reply: func(peer, target netip.AddrPort) (Reply, error) {
 			backend, _ := guard.snapshot()

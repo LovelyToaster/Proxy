@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/packetbuf"
 )
 
 type Listener struct {
@@ -39,12 +40,13 @@ type Reply struct {
 
 type PacketListener struct {
 	*net.UDPConn
-	closePacket  func() error
-	Transparent  bool
-	ReadPacket   func([]byte) (int, netip.AddrPort, netip.AddrPort, error)
-	Reply        func(peer, target netip.AddrPort) (Reply, error)
-	KernelDrops  func() (uint64, error)
-	CaptureDrops func() (uint64, error)
+	closePacket     func() error
+	Transparent     bool
+	ReadPacket      func([]byte) (int, netip.AddrPort, netip.AddrPort, error)
+	ReadOwnedPacket func() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error)
+	Reply           func(peer, target netip.AddrPort) (Reply, error)
+	KernelDrops     func() (uint64, error)
+	CaptureDrops    func() (uint64, error)
 }
 
 func (p *PacketListener) Close() error {
