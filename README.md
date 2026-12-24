@@ -92,7 +92,8 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 规则按配置顺序依次匹配：`cidr`（IP 或网段）、`geoip`（国家代码库）、`port`（目标端口）、`network`（协议类型）。
 - 未命中的流量由末尾未设条件的默认规则处理。
 - 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
-- UDP 发送队列按缓冲区容量分档，直连与代理共享 8 MiB 预算，含正在发送的包。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。队列超预算丢包已包含在用户态总丢包数中。内核和捕获层各自计数，支持时提供相应字段。
+- UDP 发送队列按缓冲区容量分档（64 B–65536 B，与 Windows WinDivert 捕获队列和回包构造共用 `internal/packetbuf` 分级池），直连与代理共享 8 MiB 预算，含正在发送的包。Windows 捕获路径通过自有缓冲移交至会话发送队列减少用户态载荷拷贝，Linux TPROXY 与显式监听保留单次拷入发送池；双平台 SOCKS5 UDP 出站在同档位余量足够（IPv4 10 B / IPv6 22 B）时原地封装，不越档扩容、余量不足自动回退。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。队列超预算丢包已包含在用户态总丢包数中。内核和捕获层各自计数，支持时提供相应字段。
+- TCP 中继在 Linux 优先使用 `splice` 零拷贝，其余路径优先委托 `io.WriterTo` / `io.ReaderFrom` 避免为常驻连接额外占用 256 KiB 复制缓冲；UDP 分流在配置启动、热重载与 Geo 更新时同代预建只读出站模板，每个监听协程独享最近目标缓存，并在规则达到 8 条或存在真实 GeoIP 数据库匹配时按需启用 256 组双槽二级缓存（快照切换即失效）。上述优化均无需新增配置项。
 - UDP 热重载按当前规则决定直连或代理。已有 SOCKS5 会话匹配同一流且仍走代理时，会沿用建立时的代理，回收后重建或新流使用当前配置。全局和网关接管的上游地址与防回环规则变化仍须重启。
 - DNS 过期缓存的后台刷新对同一键合并，最多并发 16 个。满载时仍返回允许使用的过期答案，后续命中可重试。清空缓存和重载后，旧请求不能回填；磁盘缓存删除失败会单独报错。
 - DNS 配置和使用的出站配置相同时，重载保留当前内存缓存。DNS 未使用 GeoSite 规则时，GeoSite 更新会保留全部 DNS 缓存。DNS 使用 GeoSite 规则时，更新或热重载按实际加载的 DAT 内容检查每个域名的上游及其 DNS 依赖，只让解析路径变化或无法验证的条目失效。日志记录此次保留和移除的条数。
@@ -385,6 +386,11 @@ Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录
 ### 测试脚本
 
 - 控制台请求状态回归测试可在 Windows 和 Linux 运行 `node --test internal/web/overview.test.cjs`，使用 Node.js 内置测试工具，无需安装第三方包。
+- TCP 与 UDP 转发微基准及存活堆对照可运行：
+  ```sh
+  go test -run '^$' -bench 'Relay|UDP|SOCKS5UDPWrite' -benchmem ./internal/stream ./internal/core ./internal/session ./internal/windivert ./internal/outbound
+  ```
+  其中 `internal/windivert` 基准仅在 Windows 编译运行；微基准用于对照本地路径与内存开销，不能替代各平台的真实透明接管验收。
 
 - Windows：
   - `scripts/windows/m1-windows.ps1`：编译并验证回环转发与服务启停。
