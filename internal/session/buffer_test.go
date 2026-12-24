@@ -20,7 +20,7 @@ func TestSendBudget(t *testing.T) {
 				t.Fatal("not queued")
 			}
 			p := <-q
-			if len(p.data) != n || cap(*p.buf) < n || m.Stats().PendingBytes != int64(cap(*p.buf)) {
+			if p.buf.Len() != n || p.buf.ClassSize() < n || m.Stats().PendingBytes != int64(p.buf.ClassSize()) {
 				t.Fatal(n)
 			}
 			m.release(p)

@@ -37,6 +37,31 @@ func Open(cfg config.Routing) (*Table, error) {
 	return table, nil
 }
 func (t *Table) Close() {}
+
+// RuleCount returns the total number of routing rules evaluated by Select.
+func (t *Table) RuleCount() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.rules)
+}
+
+// HasUDPGeoIPDB reports whether any UDP-applicable rule uses a loaded GeoIP database
+// (excluding the built-in prefix-only "private" matcher).
+func (t *Table) HasUDPGeoIPDB() bool {
+	if t == nil || len(t.db) == 0 {
+		return false
+	}
+	for _, r := range t.rules {
+		if r.Network != "" && r.Network != "udp" {
+			continue
+		}
+		if r.GeoIP != "" && r.GeoIP != "private" && t.db[r.GeoIP] != nil {
+			return true
+		}
+	}
+	return false
+}
 func (t *Table) Select(target netip.AddrPort, network string) (string, error) {
 	ip := target.Addr().Unmap().WithZone("")
 

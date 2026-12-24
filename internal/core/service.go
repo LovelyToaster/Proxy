@@ -47,6 +47,8 @@ type routeSnapshot struct {
 	cfg        config.Config
 	routes     *routing.Table
 	generation uint64
+	udpPlans   map[string]*session.Route
+	useUDPL2   bool
 }
 
 type state struct {
@@ -162,19 +164,19 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	state := &state{lifecycle: ctx, startedAt: time.Now(), cfg: cfg, routes: routes, generation: 1, active: make(map[uint64]connection), connected: make(map[string]uint64), store: store, geo: manifest, geoTimer: make(chan struct{}, 1)}
-	state.snap.Store(&routeSnapshot{cfg: cfg, routes: routes, generation: 1})
 	state.runtimeDirectory = directory
 	state.configPath = path
 	state.configSnapshot = source
 	state.applyAutostart = apply
-	state.udp = session.NewUDP(state.resolveUDP)
-	defer state.udp.Close()
 	defer func() { state.routes.Close() }()
 	state.dns, err = dnsengine.New(effective.DNS, capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive), effective.Outbounds)
 	if err != nil {
 		return err
 	}
 	defer state.dns.Close()
+	state.snap.Store(state.buildRouteSnapshot(cfg, routes, 1))
+	state.udp = session.NewUDPWithLookup(state.newUDPLookup)
+	defer state.udp.Close()
 
 	control, err := ipc.Listen(directory, cfg.Service.StatusGroup)
 	if err != nil {
@@ -410,31 +412,6 @@ func (s *state) interceptDNS(listener *capture.PacketListener) func([]byte, neti
 		})
 		return true
 	}
-}
-
-func (s *state) snapshot() routeSnapshot {
-	if ptr := s.snap.Load(); ptr != nil {
-		return *ptr
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return routeSnapshot{cfg: s.cfg, routes: s.routes, generation: s.generation}
-}
-
-func (s *state) resolveUDP(target netip.AddrPort) (session.Route, error) {
-	snap := s.snapshot()
-	name, err := snap.routes.Select(target, "udp")
-	if err != nil {
-		return session.Route{}, err
-	}
-	selected := name
-	proxy := snap.cfg.Outbounds[name]
-	if proxy.Type == "http" && proxy.UDPFallback != "" {
-		name = proxy.UDPFallback
-		proxy = snap.cfg.Outbounds[name]
-	}
-	return session.Route{Selected: selected, Generation: snap.generation, Name: name, Outbound: proxy,
-		Dialer: s.dns.Dialer(capture.Dialer(snap.cfg.Capture, snap.cfg.Network.TCPKeepAlive)), Network: snap.cfg.Network}, nil
 }
 
 func closeListeners(listeners []capture.Listener) {

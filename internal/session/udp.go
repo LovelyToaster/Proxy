@@ -14,6 +14,7 @@ import (
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/outbound"
+	"proxy.local/m0/internal/packetbuf"
 )
 
 const (
@@ -28,6 +29,12 @@ type Route struct {
 	Outbound   config.Outbound
 	Dialer     net.Dialer
 	Network    config.Network
+}
+
+// RouteLookup resolves a normalized UDP target into a read-only Route template.
+// Each UDP.Serve goroutine creates and owns its own RouteLookup instance.
+type RouteLookup interface {
+	Resolve(target netip.AddrPort) (*Route, error)
 }
 
 type Drops struct {
@@ -65,6 +72,7 @@ type UDP struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	resolve           func(netip.AddrPort) (Route, error)
+	newLookup         func() RouteLookup
 	mu                sync.Mutex
 	sessions          map[flow]*association
 	directSessions    map[directKey]*association
@@ -99,8 +107,7 @@ type directKey struct {
 }
 
 type udpPacket struct {
-	buf    *[]byte
-	data   []byte
+	buf    packetbuf.Buffer
 	target netip.AddrPort
 }
 
@@ -129,7 +136,38 @@ func NewUDP(resolve func(netip.AddrPort) (Route, error)) *UDP {
 	}
 }
 
+// NewUDPWithLookup creates a UDP session manager that instantiates a dedicated
+// RouteLookup per listener goroutine to avoid per-packet Route value copies.
+func NewUDPWithLookup(factory func() RouteLookup) *UDP {
+	m := NewUDP(nil)
+	m.newLookup = factory
+	return m
+}
+
 func (m *UDP) Serve(listener *capture.PacketListener, intercept func([]byte, netip.AddrPort, netip.AddrPort) bool) error {
+	var lookup RouteLookup
+	if m.newLookup != nil {
+		lookup = m.newLookup()
+	}
+	if listener.ReadOwnedPacket != nil {
+		for {
+			pkt, peer, target, err := listener.ReadOwnedPacket()
+			if errors.Is(err, capture.ErrInvalidDatagram) {
+				pkt.Release()
+				m.invalidInput.Add(1)
+				continue
+			}
+			if err != nil {
+				pkt.Release()
+				return err
+			}
+			if intercept != nil && intercept(pkt.Bytes(), peer, target) {
+				pkt.Release()
+				continue
+			}
+			m.submitOwnedWithLookup(lookup, listener, peer, target, pkt)
+		}
+	}
 	payload := make([]byte, 65535)
 	for {
 		n, peer, target, err := listener.ReadPacket(payload)
@@ -143,7 +181,7 @@ func (m *UDP) Serve(listener *capture.PacketListener, intercept func([]byte, net
 		if intercept != nil && intercept(payload[:n], peer, target) {
 			continue
 		}
-		m.submit(listener, peer, target, payload[:n])
+		m.submitWithLookup(lookup, listener, peer, target, payload[:n])
 	}
 }
 
@@ -175,8 +213,94 @@ func (m *UDP) Stats() Stats {
 }
 
 func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPort, payload []byte) {
+	var lookup RouteLookup
+	if m.newLookup != nil {
+		lookup = m.newLookup()
+	}
+	m.submitWithLookup(lookup, listener, peer, target, payload)
+}
+
+func (m *UDP) submitOwnedWithLookup(lookup RouteLookup, listener *capture.PacketListener, peer, target netip.AddrPort, pkt packetbuf.Buffer) {
 	target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
-	route, err := m.resolve(target)
+	var route *Route
+	var err error
+	if lookup != nil {
+		route, err = lookup.Resolve(target)
+	} else {
+		var resolved Route
+		resolved, err = m.resolve(target)
+		route = &resolved
+	}
+	if err != nil {
+		pkt.Release()
+		m.noRoute.Add(1)
+		m.failed.Add(1)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// All producers hold mu. Consumers can only decrease the pending charge.
+	charge := pkt.ClassSize()
+	if m.pendingBytes.Load()+int64(charge) > maxPendingBytes {
+		pkt.Release()
+		m.budgetDropped.Add(1)
+		return
+	}
+	selected := m.selectSessionLocked(listener, peer, target, route)
+	if selected == nil {
+		pkt.Release()
+		m.sessionLimit.Add(1)
+		return
+	}
+	packets := selected.packets
+	if len(packets) == cap(packets) {
+		pkt.Release()
+		m.queueFull.Add(1)
+		return
+	}
+	if logging.Default.Enabled(m.ctx, slog.LevelDebug) {
+		logging.Debugf("UDP enqueue %s: rule=%s selected=%s generation=%d actual=%s generation=%d",
+			target, route.Selected, route.Name, route.Generation, selected.outbound, selected.generation)
+	}
+	m.pendingBytes.Add(int64(charge))
+	packets <- udpPacket{buf: pkt, target: target}
+}
+
+func (m *UDP) selectSessionLocked(listener *capture.PacketListener, peer, target netip.AddrPort, route *Route) *association {
+	if route.Outbound.Type == "direct" {
+		k := directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}
+		a := m.directSessions[k]
+		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
+			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
+			m.directSessions[k] = a
+			// Only the new worker needs a heap-backed copy of the route.
+			initial := *route
+			m.workers.Go(func() { m.runDirect(k, a, initial) })
+		}
+		return a
+	}
+	k := flow{listener: listener, peer: peer, target: target}
+	a := m.sessions[k]
+	if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
+		a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
+		m.sessions[k] = a
+		initial := *route
+		m.workers.Go(func() { m.run(k, a, initial) })
+	}
+	return a
+}
+
+func (m *UDP) submitWithLookup(lookup RouteLookup, listener *capture.PacketListener, peer, target netip.AddrPort, payload []byte) {
+	target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
+	var route *Route
+	var err error
+	if lookup != nil {
+		route, err = lookup.Resolve(target)
+	} else {
+		var resolved Route
+		resolved, err = m.resolve(target)
+		route = &resolved
+	}
 	if err != nil {
 		m.noRoute.Add(1)
 		m.failed.Add(1)
@@ -185,34 +309,12 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// All producers hold mu. Consumers can only decrease the pending charge.
-	class := sendClass(len(payload))
-	if m.pendingBytes.Load()+int64(class.size) > maxPendingBytes {
+	charge := packetbuf.ClassSize(len(payload))
+	if m.pendingBytes.Load()+int64(charge) > maxPendingBytes {
 		m.budgetDropped.Add(1)
 		return
 	}
-	var selected *association
-	if route.Outbound.Type == "direct" {
-		k := directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}
-		a := m.directSessions[k]
-		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
-			m.directSessions[k] = a
-			// Only the new worker needs a heap-backed copy of the route.
-			initial := route
-			m.workers.Go(func() { m.runDirect(k, a, initial) })
-		}
-		selected = a
-	} else {
-		k := flow{listener: listener, peer: peer, target: target}
-		a := m.sessions[k]
-		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
-			m.sessions[k] = a
-			initial := route
-			m.workers.Go(func() { m.run(k, a, initial) })
-		}
-		selected = a
-	}
+	selected := m.selectSessionLocked(listener, peer, target, route)
 	if selected == nil {
 		m.sessionLimit.Add(1)
 		return
@@ -226,10 +328,9 @@ func (m *UDP) submit(listener *capture.PacketListener, peer, target netip.AddrPo
 		logging.Debugf("UDP enqueue %s: rule=%s selected=%s generation=%d actual=%s generation=%d",
 			target, route.Selected, route.Name, route.Generation, selected.outbound, selected.generation)
 	}
-	m.pendingBytes.Add(int64(class.size))
-	buf := class.pool.Get().(*[]byte)
-	n := copy(*buf, payload)
-	packets <- udpPacket{buf: buf, data: (*buf)[:n], target: target}
+	m.pendingBytes.Add(int64(charge))
+	buf := packetbuf.CopyWithHeadroom(payload, packetbuf.SOCKS5Headroom)
+	packets <- udpPacket{buf: buf, target: target}
 }
 
 func (m *UDP) runDirect(key directKey, session *association, route Route) {
@@ -329,7 +430,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 		case <-received:
 			return
 		case packet := <-session.packets:
-			_, err := conn.WriteToUDPAddrPort(packet.data, packet.target)
+			_, err := conn.WriteToUDPAddrPort(packet.buf.Bytes(), packet.target)
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
@@ -413,6 +514,11 @@ func (m *UDP) run(key flow, session *association, route Route) {
 	}()
 	defer func() { conn.Close(); <-received }()
 
+	type packetWriter interface {
+		WritePacket(packetbuf.Buffer) (int, error)
+	}
+	pw, _ := conn.(packetWriter)
+
 	for {
 		select {
 		case <-m.ctx.Done():
@@ -420,7 +526,12 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		case <-received:
 			return
 		case packet := <-session.packets:
-			_, err := conn.Write(packet.data)
+			var err error
+			if pw != nil {
+				_, err = pw.WritePacket(packet.buf)
+			} else {
+				_, err = conn.Write(packet.buf.Bytes())
+			}
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
