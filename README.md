@@ -340,8 +340,8 @@ Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录
 - 实时查看当前驱动/模式、活动连接（含还原后的真实源地址）与 UDP 会话统计；
 - 查看 DNS 命中率、缓存条目数、累计平均处理延迟（总体及过期缓存命中、有效缓存命中、上游查询、查询失败各分类耗时，按 `µs`/`ms`/`s` 自适应展示）、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
 - 查看分级滚动内存日志（支持关键词搜索与按级别筛选），并支持在页面中**临时切换运行期日志级别**（如临时开启 `debug` 排查 TCP/UDP 分流与 DNS 解析路径）；临时调整仅在当前运行期生效，不回写配置文件，点击“恢复默认”、执行重载配置（`Reload`）或重启服务后将自动恢复为配置默认级别；
-- 默认进入「总览」，查看 TCP 活跃连接和上限、UDP 活跃会话、DNS 命中分布与连接表。侧栏可进入「性能」「异常」及「日志」。
-- 「性能」展示 Proxy 进程 CPU 占用率、常驻内存、Go 堆使用量与协程数。CPU 按整机逻辑处理器总容量为 100% 计算。常驻内存已包含 Go 堆的驻留部分。CPU 和常驻内存趋势在当前浏览器标签页保留最近 5 分钟，服务重启后重新绘制。
+- 默认进入「总览」，查看 TCP 活跃连接/上限与总失败次数、UDP 活跃会话与总丢包、DNS 命中分布与连接表。侧栏可进入「性能」「异常」及「日志」。
+- 「性能」展示 Proxy 进程 CPU 占用率、常驻内存、Go 堆使用量与协程数。CPU 按整机逻辑处理器总容量为 100% 计算，常驻内存已包含 Go 堆的驻留部分。后端启动后每 2 秒持续采样并保留最近 5 分钟历史，打开页面即可直接查看近期趋势，服务重启后重新绘制。
 - 「异常」展示 TCP 拒绝和故障分类、UDP 丢包和收发错误、DNS 查询失败，以及 UDP 发送队列的实时用量与预算。计数从本次服务启动时累计，热重载保留，重启重新计数。CLI 可用 `proxy status --json` 查看 TCP/UDP 分类，DNS 失败计数可用 `proxy dns status --json` 查看。
 - 数据页每 2 秒刷新当前可见页面，支持手动刷新、配置重载和清空 DNS 缓存。刷新失败时保留上次成功数据并标明过期时间。状态接口为 `GET /api/overview`、`GET /api/performance` 和 `GET /api/errors`，共用控制台监听地址。
 - 验证可运行 `go test ./internal/dnsengine ./internal/session ./internal/core ./internal/web` 和 `node --test internal/web/overview.test.cjs`。透明接管仍需在对应系统上执行平台验收。

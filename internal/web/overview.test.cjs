@@ -4,18 +4,25 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-function dashboard() {
+function dashboard(stubOverview = true) {
   const warning = { hidden: true };
   const notices = [];
   const elements = new Map([['overview-warning', warning]]);
   const element = id => {
-    if (!elements.has(id)) elements.set(id, { hidden: true, classList: { toggle() {}, add() {}, remove() {} }, setAttribute() {}, removeAttribute() {} });
+    if (!elements.has(id)) elements.set(id, {
+      hidden: true,
+      classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+      setAttribute() {}, removeAttribute() {},
+      querySelector() { return null; },
+      getContext() { return { scale() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {} }; }
+    });
     return elements.get(id);
   };
   const ctx = vm.createContext({
     AbortController, setTimeout, clearTimeout,
-    window: { matchMedia: () => ({ addEventListener() {} }) },
+    window: { matchMedia: () => ({ addEventListener() {} }), devicePixelRatio: 1 },
     document: {
+      documentElement: { classList: { contains() { return false; } } },
       addEventListener() {},
       getElementById: element
     },
@@ -23,7 +30,7 @@ function dashboard() {
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8'), ctx);
   const renders = [];
-  ctx.renderOverview = value => renders.push(value);
+  if (stubOverview) ctx.renderOverview = value => renders.push(value);
   return { ctx, warning, notices, renders, element };
 }
 
@@ -81,7 +88,27 @@ test('总览是默认页，异常仅通过同级导航进入', () => {
   }
   const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
   assert.match(html, /nav-overview[\s\S]*nav-performance[\s\S]*nav-errors[\s\S]*nav-logs/);
-  assert.doesNotMatch(html, /查看异常|metric-udp-drops|udp-budget/);
+  assert.match(html, /metric-udp-drops/);
+  assert.doesNotMatch(html, /查看异常|udp-budget/);
+});
+
+test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () => {
+  const { ctx, element } = dashboard(false);
+  vm.runInContext(`
+    renderOverview({
+      driver: 'WinDivert',
+      scope: '全局透明接管',
+      active_tcp: 46,
+      max_tcp: 1024,
+      tcp_errors: { limit_rejected: 2, routing_failed: 1, prepare_failed: 0, dial_failed: 3, relay_failed: 4 },
+      udp_stats: { active: 91, dropped: 5, kernel_dropped: 2, capture_dropped: 1 },
+      dns_stats: { cached: 10, max_entries: 4096, hit_rate: '50%', queries: 0 }
+    }, true);
+  `, ctx);
+  assert.equal(element('metric-tcp').innerText, '46 个活跃 / 上限 1024');
+  assert.equal(element('metric-tcp-sub').innerText, '总失败 10 次');
+  assert.equal(element('metric-udp-sessions').innerText, '91 会话');
+  assert.equal(element('metric-udp-drops').innerText, '总丢包 8');
 });
 
 test('异常页区分零值、未启用和缺失，使用实际队列预算', () => {
@@ -136,4 +163,25 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空',
   assert.match(element('performance-data').innerHTML, /采样中/);
   assert.match(element('performance-data').innerHTML, /不可用/);
   assert.doesNotMatch(element('performance-data').innerHTML, /<polyline/);
+
+  // 服务端持续采样返回历史数组时，首次打开直接渲染折线
+  vm.runInContext(`
+    renderPerformance({
+      started_at: 'third',
+      sampled_at: new Date(6000).toISOString(),
+      uptime_seconds: 6,
+      cpu_percent: 12.5,
+      cpu_state: 'available',
+      rss_bytes: 2097152,
+      heap_bytes: 1048576,
+      goroutines: 12,
+      samples: [
+        { sampled_at: new Date(2000).toISOString(), cpu_percent: 5.0, rss_bytes: 1048576 },
+        { sampled_at: new Date(4000).toISOString(), cpu_percent: 10.0, rss_bytes: 1572864 },
+        { sampled_at: new Date(6000).toISOString(), cpu_percent: 12.5, rss_bytes: 2097152 }
+      ]
+    });
+  `, ctx);
+  assert.equal(vm.runInContext('performanceSamples.length', ctx), 3);
+  assert.match(element('performance-data').innerHTML, /<polyline /);
 });

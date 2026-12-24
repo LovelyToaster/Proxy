@@ -49,6 +49,37 @@ func TestProcessSampler(t *testing.T) {
 	if missing := s.sample(base.Add(14 * time.Second)); missing.CPUState != "unavailable" || missing.RSSBytes != nil {
 		t.Fatalf("unavailable: %+v", missing)
 	}
+	if len(s.history) == 0 || len(s.history) > performanceMaxSamples {
+		t.Fatalf("unexpected history length: %d", len(s.history))
+	}
+}
+
+func TestProcessSamplerContinuousAndWindow(t *testing.T) {
+	base := time.Now()
+	cpu, rss := time.Second, uint64(8192)
+	s := &processSampler{started: base, processors: 2, read: func() (*time.Duration, *uint64) {
+		c, r := cpu, rss
+		return &c, &r
+	}}
+	for i := range 160 {
+		cpu += 200 * time.Millisecond
+		data := s.sample(base.Add(time.Duration(i*2) * time.Second))
+		if i == 159 && len(data.Samples) != performanceMaxSamples {
+			t.Fatalf("expected bounded %d samples, got %d", performanceMaxSamples, len(data.Samples))
+		}
+	}
+
+	bg := &processSampler{started: time.Now(), processors: 2, read: func() (*time.Duration, *uint64) {
+		c, r := time.Second, uint64(4096)
+		return &c, &r
+	}}
+	bg.start(20 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
+	bg.stop()
+	snap := bg.sample(time.Now().Add(2 * time.Second))
+	if len(snap.Samples) < 2 {
+		t.Fatalf("expected background sampling to record history, got %d", len(snap.Samples))
+	}
 }
 
 func TestNativeProcessSample(t *testing.T) {
@@ -87,7 +118,7 @@ func TestDiagnosticEndpoints(t *testing.T) {
 	rec = do(http.MethodGet, "/api/performance")
 	var perf PerformanceData
 	if err := json.Unmarshal(rec.Body.Bytes(), &perf); err != nil || rec.Code != 200 ||
-		!perf.StartedAt.Equal(base) || perf.CPUPercent != nil || perf.HeapBytes == 0 || perf.Goroutines == 0 {
+		!perf.StartedAt.Equal(base) || perf.HeapBytes == 0 || perf.Goroutines == 0 || len(perf.Samples) == 0 {
 		t.Fatalf("performance data: %s (%v)", rec.Body, err)
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {

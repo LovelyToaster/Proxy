@@ -215,13 +215,19 @@ function renderOverview(data, forceRender = false) {
   // 卡片 2: TCP 连接
   const tcpElem = document.getElementById('metric-tcp');
   const tcpSubElem = document.getElementById('metric-tcp-sub');
-  if (tcpElem) tcpElem.innerText = `${data.active_tcp || 0} 个活跃`;
-  if (tcpSubElem) tcpSubElem.innerText = `上限 ${data.max_tcp || 256}`;
+  const tcpErrors = data.tcp_errors || {};
+  const tcpFailures = (tcpErrors.limit_rejected || 0) + (tcpErrors.routing_failed || 0) +
+    (tcpErrors.prepare_failed || 0) + (tcpErrors.dial_failed || 0) + (tcpErrors.relay_failed || 0);
+  if (tcpElem) tcpElem.innerText = `${data.active_tcp || 0} 个活跃 / 上限 ${data.max_tcp || 256}`;
+  if (tcpSubElem) tcpSubElem.innerText = `总失败 ${tcpFailures.toLocaleString()} 次`;
 
   // 卡片 3: UDP 传输
   const udpSessionsElem = document.getElementById('metric-udp-sessions');
-  if (udpSessionsElem && data.udp_stats) {
-    udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
+  const udpDropsElem = document.getElementById('metric-udp-drops');
+  if (data.udp_stats) {
+    if (udpSessionsElem) udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
+    const drops = (data.udp_stats.dropped || 0) + (data.udp_stats.kernel_dropped || 0) + (data.udp_stats.capture_dropped || 0);
+    if (udpDropsElem) udpDropsElem.innerText = `总丢包 ${drops.toLocaleString()}`;
   }
 
   // 卡片 4: DNS 缓存
@@ -556,6 +562,27 @@ function recordPerformance(data) {
     performanceStartedAt = data.started_at;
     performanceSamples = [];
     performanceGap = true;
+  }
+  if (Array.isArray(data.samples) && data.samples.length > 0) {
+    const merged = [];
+    for (const item of data.samples) {
+      const time = Date.parse(item.sampled_at);
+      if (!Number.isFinite(time)) continue;
+      const prev = merged.at(-1);
+      if (prev && time <= prev.time) continue;
+      merged.push({
+        time,
+        cpu: item.cpu_percent,
+        rss: Number.isFinite(item.rss_bytes) ? item.rss_bytes / 1048576 : null,
+        gap: !prev || time - prev.time > 4000
+      });
+    }
+    if (merged.length > 0) {
+      const latest = merged.at(-1).time;
+      performanceSamples = merged.filter(sample => sample.time >= latest - 300000).slice(-150);
+      performanceGap = false;
+      return;
+    }
   }
   const time = Date.parse(data.sampled_at);
   if (!Number.isFinite(time)) return;

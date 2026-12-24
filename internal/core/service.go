@@ -782,6 +782,7 @@ func (s *state) Overview() (web.OverviewData, error) {
 		Generation:   generation,
 		ActiveTCP:    len(activeSnap),
 		MaxTCP:       maxTCP,
+		TCPErrors:    s.tcpStats(),
 		Connected:    connected,
 		ActiveConns:  activeConns,
 		UDPStats:     udp,

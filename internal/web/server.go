@@ -64,6 +64,7 @@ type OverviewData struct {
 	Generation   uint64            `json:"generation"`
 	ActiveTCP    int               `json:"active_tcp"`
 	MaxTCP       int               `json:"max_tcp"`
+	TCPErrors    TCPErrors         `json:"tcp_errors"`
 	Connected    map[string]uint64 `json:"connected"`
 	ActiveConns  []ActiveConn      `json:"active_conns"`
 	UDPStats     session.Stats     `json:"udp_stats"`
@@ -148,6 +149,7 @@ func New(listen string, provider Provider, startedAt time.Time) (*Server, error)
 		ReadTimeout:  15 * time.Second,
 		WriteTimeout: 0, // Disabled for SSE streaming
 	}
+	s.process.start(performanceSampleInterval)
 
 	return s, nil
 }
@@ -175,11 +177,13 @@ func (s *Server) Serve() error {
 
 // Shutdown gracefully shuts down the server.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.process.stop()
 	return s.http.Shutdown(ctx)
 }
 
 // Close immediately closes the listener and active connections.
 func (s *Server) Close() error {
+	s.process.stop()
 	return s.http.Close()
 }
 
