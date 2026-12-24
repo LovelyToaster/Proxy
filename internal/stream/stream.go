@@ -48,9 +48,15 @@ func Relay(client, server Conn, idle time.Duration) error {
 			if touch != nil {
 				reader = activeReader{Reader: src, touch: touch}
 			}
-			bufPtr := copyBufPool.Get().(*[]byte)
-			_, err = io.CopyBuffer(dst, reader, *bufPtr)
-			copyBufPool.Put(bufPtr)
+			_, isWriterTo := reader.(io.WriterTo)
+			_, isReaderFrom := dst.(io.ReaderFrom)
+			if isWriterTo || isReaderFrom {
+				_, err = io.Copy(dst, reader)
+			} else {
+				bufPtr := copyBufPool.Get().(*[]byte)
+				_, err = io.CopyBuffer(dst, reader, *bufPtr)
+				copyBufPool.Put(bufPtr)
+			}
 		}
 		if err != nil {
 			dst.Close()

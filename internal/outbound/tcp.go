@@ -106,3 +106,6 @@ type bufferedConn struct {
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+// WriteTo preserves buffered HTTP CONNECT pre-read bytes before draining the underlying TCPConn.
+func (c *bufferedConn) WriteTo(w io.Writer) (int64, error) { return io.Copy(w, c.reader) }
