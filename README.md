@@ -85,7 +85,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 依赖循环检测：SOCKS5/HTTP 节点域名、更新下载域名及未配置 bootstrap 的 DoH 域名均由 `dns.rules` 解析。若检测到 DNS 上游与出站代理之间存在循环依赖，加载配置时报错 `DNS dependency cycle`。
 - DNS 劫持：配置 `dns.hijack: true` 且 `dns.enabled: true` 时，接管 53 端口请求并转入内置 DNS 引擎处理。启动前会检查本机 53 端口（UDP/TCP）是否已被其他服务（如 `dnsmasq`、`systemd-resolved` 等）占用；若存在冲突将直接报错并中止启动，避免透明回包绑定 53 端口失败导致静默超时。
-- DNS 缓存机制：默认启用 `arc` 算法与 Serve-Stale（宽限期 `24h`、返回保护 TTL `5s`，后台 SingleFlight 异步刷新），并每 `1h` 持久化至 `data/dns_cache.dat`；对无状态 EDNS0 选项（Padding/Cookie 等）及 `NODATA`/`NXDOMAIN` 否定响应（默认 `negative_ttl: 60s`，同时作为无 SOA 兜底与含 SOA 时的最大 TTL 上限）正常缓存，但否定响应不启用 Serve-Stale（过期即同步重查上游）且不持久化落盘；`type: system` 上游按当前系统 DNS 服务器列表签名隔离缓存，切换网络或重启后自动失效旧网络条目。
+- DNS 缓存机制：默认启用 `arc` 算法与 Serve-Stale（宽限期 `24h`、返回保护 TTL `5s`，后台 SingleFlight 异步刷新），并每 `1h` 持久化至 `data/dns_cache.dat`；对无状态 EDNS0 选项（Padding/Cookie 等）及 `NODATA`/`NXDOMAIN` 否定响应（默认 `negative_ttl: 60s`，同时作为无 SOA 兜底与含 SOA 时的最大 TTL 上限）正常缓存，但否定响应不启用 Serve-Stale（过期即同步重查上游）且不持久化落盘；缓存容量或 `16 MiB` 字节上限承压时，LRU 与 ARC 均通过索引最小堆优先替换已完全失效条目（按最早失效顺序释放够用即停，不延长 TTL、无定时清扫，ARC 自然失效不写入幽灵列表也不调整冷热目标 `p`），无失效项时沿用原淘汰策略；`type: system` 上游按当前系统 DNS 服务器列表签名隔离缓存，切换网络或重启后自动失效旧网络条目。
 
 ### 分流与出站
 
@@ -93,7 +93,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 未命中的流量由末尾未设条件的默认规则处理。
 - 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
 - UDP 发送队列按缓冲区容量分档（64 B–65536 B，与 Windows WinDivert 捕获队列和回包构造共用 `internal/packetbuf` 分级池），直连与代理共享 8 MiB 预算，含正在发送的包。Windows 捕获路径通过自有缓冲移交至会话发送队列减少用户态载荷拷贝，Linux TPROXY 与显式监听保留单次拷入发送池；双平台 SOCKS5 UDP 出站在同档位余量足够（IPv4 10 B / IPv6 22 B）时原地封装，不越档扩容、余量不足自动回退。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。队列超预算丢包已包含在用户态总丢包数中。内核和捕获层各自计数，支持时提供相应字段。
-- TCP 中继在 Linux 优先使用 `splice` 零拷贝，其余路径优先委托 `io.WriterTo` / `io.ReaderFrom` 避免为常驻连接额外占用 256 KiB 复制缓冲；UDP 分流在配置启动、热重载与 Geo 更新时同代预建只读出站模板，每个监听协程独享最近目标缓存，并在规则达到 8 条或存在真实 GeoIP 数据库匹配时按需启用 256 组双槽二级缓存（快照切换即失效）。上述优化均无需新增配置项。
+- TCP 中继在 Linux 对直连 `*net.TCPConn` 优先使用 `splice` 零拷贝，其余用户态复制路径（含 Windows 全部连接与 HTTP 预读连接）采用按需升档的池化缓冲（空闲/小包保持 `4 KiB`，突发读满时按需借用 `128 KiB`，回落小包即归还池中），兼顾高吞吐与低空闲内存占用；UDP 分流在配置启动、热重载与 Geo 更新时按可达 UDP 规则分析依赖（跳过 TCP 专有规则并在首条无条件适用规则处停止）并同代预建只读出站模板：仅固定出站时直接返回快照模板（不分配二级缓存），仅依赖 IP（CIDR/GeoIP/private）或仅依赖端口时分别按规范化 IP（保留 IPv6 区域）或目标端口简化缓存键（未命中、会话与日志始终使用真实目标），其余混合规则保留完整目标键；每个监听协程独享最近键一级缓存，并在可达规则达到 8 条或存在真实 GeoIP 数据库匹配时按需启用 256 组双槽二级缓存（快照切换即失效）。上述优化均无需新增配置项。
 - UDP 热重载按当前规则决定直连或代理。已有 SOCKS5 会话匹配同一流且仍走代理时，会沿用建立时的代理，回收后重建或新流使用当前配置。全局和网关接管的上游地址与防回环规则变化仍须重启。
 - DNS 过期缓存的后台刷新对同一键合并，最多并发 16 个。满载时仍返回允许使用的过期答案，后续命中可重试。清空缓存和重载后，旧请求不能回填；磁盘缓存删除失败会单独报错。
 - DNS 配置和使用的出站配置相同时，重载保留当前内存缓存。DNS 未使用 GeoSite 规则时，GeoSite 更新会保留全部 DNS 缓存。DNS 使用 GeoSite 规则时，更新或热重载按实际加载的 DAT 内容检查每个域名的上游及其 DNS 依赖，只让解析路径变化或无法验证的条目失效。日志记录此次保留和移除的条数。
@@ -386,9 +386,9 @@ Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录
 ### 测试脚本
 
 - 控制台请求状态回归测试可在 Windows 和 Linux 运行 `node --test internal/web/overview.test.cjs`，使用 Node.js 内置测试工具，无需安装第三方包。
-- TCP 与 UDP 转发微基准及存活堆对照可运行：
+- TCP 与 UDP 转发、路由及 DNS 缓存微基准与存活堆对照可运行：
   ```sh
-  go test -run '^$' -bench 'Relay|UDP|SOCKS5UDPWrite' -benchmem ./internal/stream ./internal/core ./internal/session ./internal/windivert ./internal/outbound
+  go test -run '^$' -bench 'Relay|UDPRoute|Cache|SOCKS5UDPWrite' -benchmem ./internal/stream ./internal/core ./internal/dnsengine ./internal/session ./internal/windivert ./internal/outbound
   ```
   其中 `internal/windivert` 基准仅在 Windows 编译运行；微基准用于对照本地路径与内存开销，不能替代各平台的真实透明接管验收。
 
@@ -398,7 +398,7 @@ Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录
   - `scripts/windows/windivert-relay-smoke-windows.ps1`：在管理员 PowerShell 中验证限定应用的双栈 TCP/UDP 转发、退出恢复及 DNS 53 接管。DNS 阶段需要 53 端口在 Proxy 启动前空闲。
   - `scripts/windows/manual-global-test-windows.ps1`：公网分流与 DNS 缓存测试。
   - `scripts/windows/gateway-windows.ps1`：Windows 移动热点/网关模式（`scope: gateway`）驱动接管与本机自捕获测试。
-  - `scripts/windows/throughput-windows.ps1`：Windows 双栈与 WinDivert 吞吐测速与 CPU/RSS 采集。
+  - `scripts/windows/throughput-windows.ps1`：Windows 双栈与 WinDivert 吞吐测速与 CPU/RSS 采集；支持 `-Mode layered`（直连 / 纯 `stream.Relay` / 交替顺序 `windivert-scoped` 与 `windivert-full` 分层对照，含端口冲突检查、中位数与范围汇总、每 GiB CPU 与退出清理校验）、`-Mode remote -RemoteHost <IP>`（独立对端测试）与 `-DiagBuild`（`-tags windivert_diag` 批次与阶段耗时统计）。
 - Linux（在隔离网络命名空间运行，不修改宿主机网络）：
   - `scripts/linux/global-linux.sh`：验证双栈全局接管（含 ULA 旁路）与清理逻辑。
   - `scripts/linux/m2-linux.sh`：验证本机及网关双栈 UDP 多目标复用、超时与清理。使用 Python 3 读取状态 JSON，核对会话和发送队列归零。
