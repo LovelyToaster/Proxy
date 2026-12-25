@@ -561,3 +561,106 @@ func TestSOCKS5UDPSessionInPlaceAndFallback(t *testing.T) {
 		t.Fatalf("buffer leak: gets=%d puts=%d", gets.Load(), puts.Load())
 	}
 }
+
+type simplifiedTestLookup struct {
+	route *Route
+	seen  map[netip.Addr]int
+}
+
+func (l *simplifiedTestLookup) Resolve(target netip.AddrPort) (*Route, error) {
+	// Simulate IP-only simplified key lookup (ignoring port) returning shared read-only Route.
+	if l.seen == nil {
+		l.seen = make(map[netip.Addr]int)
+	}
+	l.seen[target.Addr()]++
+	return l.route, nil
+}
+
+func TestUDPSimplifiedLookupPreservesRealTargets(t *testing.T) {
+	// Two distinct UDP echo backends on the SAME IP (127.0.0.1) with DIFFERENT ports.
+	startEcho := func(tag string) (*net.UDPConn, netip.AddrPort) {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, addr, err := c.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				reply := append([]byte(tag+":"), buf[:n]...)
+				_, _ = c.WriteToUDPAddrPort(reply, addr)
+			}
+		}()
+		t.Cleanup(func() { c.Close() })
+		return c, c.LocalAddr().(*net.UDPAddr).AddrPort()
+	}
+	_, targetA := startEcho("A")
+	_, targetB := startEcho("B")
+
+	type pkt struct {
+		target  netip.AddrPort
+		payload []byte
+	}
+	type reply struct {
+		from netip.AddrPort
+		body string
+	}
+	in := make(chan pkt, 8)
+	out := make(chan reply, 8)
+	peer := netip.MustParseAddrPort("127.0.0.1:41234")
+	listener := &capture.PacketListener{
+		ReadPacket: func(p []byte) (int, netip.AddrPort, netip.AddrPort, error) {
+			m, ok := <-in
+			if !ok {
+				return 0, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
+			}
+			return copy(p, m.payload), peer, m.target, nil
+		},
+		Reply: func(_ netip.AddrPort, from netip.AddrPort) (capture.Reply, error) {
+			return capture.Reply{
+				Write: func(data []byte) error {
+					out <- reply{from: from, body: string(data)}
+					return nil
+				},
+				Close: func() {},
+			}, nil
+		},
+	}
+
+	route := &Route{
+		Selected:   "direct",
+		Generation: 1,
+		Name:       "direct",
+		Outbound:   config.Outbound{Type: "direct"},
+		Network:    config.Network{MaxUDPSessions: 8, ConnectTimeout: time.Second, UDPTimeout: 2 * time.Second},
+	}
+	mgr := NewUDPWithLookup(func() RouteLookup {
+		return &simplifiedTestLookup{route: route}
+	})
+	done := make(chan struct{})
+	go func() { defer close(done); _ = mgr.Serve(listener, nil) }()
+
+	in <- pkt{target: targetA, payload: []byte("one")}
+	in <- pkt{target: targetB, payload: []byte("two")}
+
+	got := make(map[netip.AddrPort]string, 2)
+	for range 2 {
+		select {
+		case r := <-out:
+			got[r.from] = r.body
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for multi-target direct replies")
+		}
+	}
+	if got[targetA] != "A:one" || got[targetB] != "B:two" {
+		t.Fatalf("real targets not preserved: got=%v want A=%s B=%s", got, targetA, targetB)
+	}
+
+	close(in)
+	<-done
+	mgr.Close()
+}

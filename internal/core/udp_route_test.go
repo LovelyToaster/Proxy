@@ -412,7 +412,7 @@ func TestUDPRouteZeroAllocsAfterWarmup(t *testing.T) {
 	st := makeBenchUDPState(t, 16, false)
 	lookup := st.newUDPLookup()
 	t1 := netip.MustParseAddrPort("198.18.0.1:10001")
-	t2 := netip.MustParseAddrPort("198.18.0.1:10002")
+	t2 := netip.MustParseAddrPort("198.18.0.2:10002")
 	if _, err := lookup.Resolve(t1); err != nil {
 		t.Fatal(err)
 	}
@@ -560,5 +560,292 @@ func TestUDPRouteConcurrentTwoListenersAndHotReload(t *testing.T) {
 	roundTrip(l1.LocalAddr().String(), "after-reload")
 	if afterB := mgr.Stats().Opened["direct_b"]; afterB <= beforeB {
 		t.Fatalf("expected reloaded route direct_b to open new session: before=%d after=%d", beforeB, afterB)
+	}
+}
+
+func assertUDPLookupMatchesOracle(t *testing.T, st *state, targets []netip.AddrPort) {
+	t.Helper()
+	snap := st.loadSnapshot()
+	lookup := st.newUDPLookup()
+	for pass := range 2 {
+		for _, target := range targets {
+			wantName, wantErr := snap.routes.Select(target, "udp")
+			got, gotErr := lookup.Resolve(target)
+			if (gotErr != nil) != (wantErr != nil) {
+				t.Fatalf("pass=%d target=%s err mismatch: got=%v want=%v", pass, target, gotErr, wantErr)
+			}
+			if wantErr != nil {
+				continue
+			}
+			wantPlan := snap.udpPlans[wantName]
+			if wantPlan == nil {
+				t.Fatalf("missing template for outbound %q", wantName)
+			}
+			assertRouteEqual(t, got, *wantPlan)
+		}
+	}
+}
+
+func TestUDPRouteMatchesTableSelectOracle(t *testing.T) {
+	geoPath := makeTestGeoIPDAT(t, "CN", "198.18.0.0/16", "2001:db8:c0::/48")
+	outbounds := map[string]config.Outbound{
+		"direct":  {Type: "direct"},
+		"proxy":   {Type: "socks5", Address: "127.0.0.1:1080", UDP: true},
+		"http_fb": {Type: "http", Address: "127.0.0.1:8080", UDPFallback: "proxy"},
+	}
+	targets := []netip.AddrPort{
+		netip.MustParseAddrPort("198.18.1.1:53"),
+		netip.MustParseAddrPort("198.18.1.1:443"),
+		netip.MustParseAddrPort("198.18.1.1:8443"),
+		netip.MustParseAddrPort("198.18.2.9:443"),
+		netip.MustParseAddrPort("198.51.100.7:443"),
+		netip.MustParseAddrPort("198.51.100.7:53"),
+		netip.MustParseAddrPort("10.0.0.1:443"),
+		netip.MustParseAddrPort("100.64.0.1:80"),
+		netip.MustParseAddrPort("[::ffff:198.18.1.1]:443"),
+		netip.MustParseAddrPort("[::ffff:198.51.100.7]:53"),
+		netip.MustParseAddrPort("[2001:db8:c0::1]:443"),
+		netip.MustParseAddrPort("[2001:db8:1::1]:8443"),
+		netip.MustParseAddrPort("[fe80::1%eth0]:443"),
+		netip.MustParseAddrPort("[fe80::1%eth1]:443"),
+		netip.MustParseAddrPort("203.0.113.10:1"),
+		netip.MustParseAddrPort("203.0.113.10:65535"),
+	}
+
+	cases := []struct {
+		name    string
+		geoIPDB string
+		rules   []config.Rule
+	}{
+		{
+			name: "fixed-single-default",
+			rules: []config.Rule{
+				{Network: "tcp", CIDR: netip.MustParsePrefix("198.18.0.0/16"), PortFirst: 443, PortLast: 443, Outbound: "proxy"},
+				{Outbound: "direct"},
+				{Network: "udp", PortFirst: 53, PortLast: 53, Outbound: "proxy"}, // unreachable
+			},
+		},
+		{
+			name:    "ip-only-cidr-geoip-private",
+			geoIPDB: geoPath,
+			rules: []config.Rule{
+				{Network: "tcp", PortFirst: 443, PortLast: 443, Outbound: "proxy"},
+				{GeoIP: "private", Outbound: "direct"},
+				{GeoIP: "CN", Outbound: "http_fb"},
+				{CIDR: netip.MustParsePrefix("198.51.100.0/24"), Outbound: "proxy"},
+				{Outbound: "direct"},
+			},
+		},
+		{
+			name: "port-only",
+			rules: []config.Rule{
+				{Network: "tcp", CIDR: netip.MustParsePrefix("198.18.0.0/16"), Outbound: "proxy"},
+				{Network: "udp", PortFirst: 53, PortLast: 53, Outbound: "direct"},
+				{PortFirst: 400, PortLast: 500, Outbound: "http_fb"},
+				{Outbound: "proxy"},
+			},
+		},
+		{
+			name: "mixed-ip-and-port",
+			rules: []config.Rule{
+				{Network: "udp", CIDR: netip.MustParsePrefix("198.18.1.0/24"), Outbound: "direct"},
+				{Network: "udp", PortFirst: 443, PortLast: 443, Outbound: "proxy"},
+				{Outbound: "http_fb"},
+			},
+		},
+		{
+			name: "no-udp-route",
+			rules: []config.Rule{
+				{Network: "tcp", Outbound: "direct"},
+			},
+		},
+		{
+			name: "partial-match-with-no-fallback",
+			rules: []config.Rule{
+				{Network: "udp", CIDR: netip.MustParsePrefix("198.18.0.0/16"), Outbound: "direct"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Config{
+				Capture:   config.Capture{Mode: "off"},
+				Outbounds: outbounds,
+				Routing:   config.Routing{GeoIPDB: tc.geoIPDB, Rules: tc.rules},
+			}
+			st := makeUDPTestState(t, cfg, 1, nil)
+			assertUDPLookupMatchesOracle(t, st, targets)
+		})
+	}
+}
+
+func TestUDPRouteSimplifiedKeyStatsAndCrossModeReload(t *testing.T) {
+	outbounds := map[string]config.Outbound{
+		"direct":  {Type: "direct"},
+		"proxy":   {Type: "socks5", Address: "127.0.0.1:1080", UDP: true},
+		"http_fb": {Type: "http", Address: "127.0.0.1:8080", UDPFallback: "proxy"},
+	}
+
+	// 1. Start with Fixed mode (TCP rules + unconditional UDP fallback -> http_fb).
+	cfgFixed := config.Config{
+		Capture:   config.Capture{Mode: "off"},
+		Outbounds: outbounds,
+		Routing: config.Routing{
+			Rules: []config.Rule{
+				{Network: "tcp", CIDR: netip.MustParsePrefix("10.0.0.0/8"), Outbound: "direct"},
+				{Outbound: "http_fb"},
+			},
+		},
+	}
+	st := makeUDPTestState(t, cfgFixed, 1, nil)
+	if snap := st.loadSnapshot(); snap.udpKeyMode != routing.UDPKeyFixed || snap.useUDPL2 {
+		t.Fatalf("fixed mode snapshot invalid: mode=%v useL2=%v", snap.udpKeyMode, snap.useUDPL2)
+	}
+	lookup := st.newUDPLookupWithMode(udpCacheAuto)
+	stats := &udpLookupStats{}
+	lookup.stats = stats
+
+	for i := range 64 {
+		target := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, 0, byte(i + 1)}), uint16(1000+i))
+		r, err := lookup.Resolve(target)
+		if err != nil || r.Selected != "http_fb" || r.Name != "proxy" {
+			t.Fatalf("fixed resolve %s: %+v err=%v", target, r, err)
+		}
+	}
+	if stats.fixedHits != 64 || stats.selectCalls != 0 || lookup.l2 != nil {
+		t.Fatalf("fixed mode stats=%+v l2=%v", *stats, lookup.l2 != nil)
+	}
+
+	// 2. Reload to IP-only mode with 16 rules (L2 enabled): 128 IPs x 16 rotating ports = 2048 calls.
+	ipRules := make([]config.Rule, 0, 16)
+	for i := range 14 {
+		ipRules = append(ipRules, config.Rule{
+			Network:  "udp",
+			CIDR:     netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(i), 0}), 24),
+			Outbound: "proxy",
+		})
+	}
+	ipRules = append(ipRules,
+		config.Rule{Network: "udp", CIDR: netip.MustParsePrefix("198.18.0.0/16"), Outbound: "direct"},
+		config.Rule{Network: "udp", Outbound: "http_fb"},
+	)
+	cfgIP := cfgFixed
+	cfgIP.Routing = config.Routing{Rules: ipRules}
+	tIP, err := routing.Open(cfgIP.Routing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.publish(cfgIP, tIP, nil, geodata.Manifest{})
+	if snap := st.loadSnapshot(); snap.udpKeyMode != routing.UDPKeyIP || !snap.useUDPL2 {
+		t.Fatalf("IP mode snapshot invalid: mode=%v useL2=%v", snap.udpKeyMode, snap.useUDPL2)
+	}
+
+	*stats = udpLookupStats{}
+	// Same IP with 32 rotating ports: 1 select + 31 L1 hits!
+	for p := range 32 {
+		r, err := lookup.Resolve(netip.AddrPortFrom(netip.MustParseAddr("198.18.1.1"), uint16(20000+p)))
+		if err != nil || r.Name != "direct" {
+			t.Fatalf("ip-only same-ip err=%v route=%+v", err, r)
+		}
+	}
+	if stats.selectCalls != 1 || stats.l1Hits != 31 {
+		t.Fatalf("same-IP rotating-port stats=%+v, want select=1 l1=31", *stats)
+	}
+
+	// IPv6 zone separation must still preserve zone in key and resolve accurately.
+	for _, zTarget := range []string{"[fe80::1%eth0]:443", "[fe80::1%eth0]:8443", "[fe80::1%eth1]:443"} {
+		ap := netip.MustParseAddrPort(zTarget)
+		r, err := lookup.Resolve(ap)
+		if err != nil || r.Selected != "http_fb" || r.Name != "proxy" {
+			t.Fatalf("zone target %s: %+v err=%v", zTarget, r, err)
+		}
+	}
+
+	// 128 distinct IPs x 8 rotating ports: L2 must serve majority without re-selecting per port.
+	*stats = udpLookupStats{}
+	for round := range 8 {
+		for ip := range 128 {
+			ap := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, 2, byte(ip)}), uint16(30000+round*128+ip))
+			r, err := lookup.Resolve(ap)
+			if err != nil || r.Name != "direct" {
+				t.Fatalf("128-ip round=%d ip=%d: %+v err=%v", round, ip, r, err)
+			}
+		}
+	}
+	if stats.l2Hits == 0 || stats.selectCalls >= 512 {
+		t.Fatalf("expected strong L2 reuse across rotating ports on 128 IPs, got stats=%+v", *stats)
+	}
+
+	// 3. Reload to Port-only mode with 10 rules (L2 enabled): 4096 distinct IPs on 4 ports.
+	portRules := make([]config.Rule, 0, 10)
+	for i := range 8 {
+		p := uint16(40000 + i)
+		portRules = append(portRules, config.Rule{Network: "udp", PortFirst: p, PortLast: p, Outbound: "proxy"})
+	}
+	portRules = append(portRules,
+		config.Rule{Network: "udp", PortFirst: 53, PortLast: 53, Outbound: "direct"},
+		config.Rule{Network: "udp", Outbound: "http_fb"},
+	)
+	cfgPort := cfgFixed
+	cfgPort.Routing = config.Routing{Rules: portRules}
+	tPort, err := routing.Open(cfgPort.Routing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.publish(cfgPort, tPort, nil, geodata.Manifest{})
+	if snap := st.loadSnapshot(); snap.udpKeyMode != routing.UDPKeyPort || !snap.useUDPL2 {
+		t.Fatalf("Port mode snapshot invalid: mode=%v useL2=%v", snap.udpKeyMode, snap.useUDPL2)
+	}
+	*stats = udpLookupStats{}
+	testPorts := []uint16{1, 53, 40000, 65535}
+	for i := range 400 {
+		p := testPorts[i%len(testPorts)]
+		ap := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, byte(i >> 8), byte(i)}), p)
+		wantName, err := tPort.Select(ap, "udp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := lookup.Resolve(ap)
+		if err != nil || got.Selected != wantName {
+			t.Fatalf("port-only %s: got=%+v want=%s err=%v", ap, got, wantName, err)
+		}
+	}
+	if stats.selectCalls > 4 {
+		t.Fatalf("port-only 4 ports across 400 IPs should select <=4 times, got stats=%+v", *stats)
+	}
+
+	// 4. Reload to Full mode (mixed IP + Port), then back to Fixed (must release L2).
+	cfgMixed := cfgFixed
+	cfgMixed.Routing = config.Routing{
+		Rules: []config.Rule{
+			{Network: "udp", CIDR: netip.MustParsePrefix("198.18.1.0/24"), PortFirst: 443, PortLast: 443, Outbound: "direct"},
+			{Network: "udp", Outbound: "proxy"},
+		},
+	}
+	tMixed, err := routing.Open(cfgMixed.Routing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.publish(cfgMixed, tMixed, nil, geodata.Manifest{})
+	if snap := st.loadSnapshot(); snap.udpKeyMode != routing.UDPKeyFull {
+		t.Fatalf("mixed mode snapshot invalid: mode=%v", snap.udpKeyMode)
+	}
+	assertUDPLookupMatchesOracle(t, st, []netip.AddrPort{
+		netip.MustParseAddrPort("198.18.1.5:443"),
+		netip.MustParseAddrPort("198.18.1.5:8443"),
+		netip.MustParseAddrPort("198.18.2.5:443"),
+	})
+
+	tFixed2, err := routing.Open(cfgFixed.Routing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.publish(cfgFixed, tFixed2, nil, geodata.Manifest{})
+	if _, err := lookup.Resolve(netip.MustParseAddrPort("198.18.1.5:443")); err != nil {
+		t.Fatal(err)
+	}
+	if lookup.l2 != nil {
+		t.Fatal("L2 table was not released after reload back to Fixed mode")
 	}
 }

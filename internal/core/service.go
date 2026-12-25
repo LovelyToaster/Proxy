@@ -48,6 +48,8 @@ type routeSnapshot struct {
 	routes     *routing.Table
 	generation uint64
 	udpPlans   map[string]*session.Route
+	udpKeyMode routing.UDPKeyMode
+	udpFixed   *session.Route
 	useUDPL2   bool
 }
 

@@ -47,12 +47,33 @@ func (s *state) buildRouteSnapshot(cfg config.Config, routes *routing.Table, gen
 			Network:    cfg.Network,
 		}
 	}
-	useL2 := routes != nil && (routes.RuleCount() >= udpRouteL2RuleThreshold || routes.HasUDPGeoIPDB())
+	var (
+		keyMode = routing.UDPKeyFull
+		fixed   *session.Route
+		useL2   bool
+	)
+	if routes != nil {
+		profile := routes.UDPProfile()
+		keyMode = profile.Mode
+		if keyMode == routing.UDPKeyFixed {
+			if plan := plans[profile.FixedOutbound]; plan != nil {
+				fixed = plan
+			} else {
+				// Preserve original error / fallback path if fixed outbound has no template.
+				keyMode = routing.UDPKeyFull
+			}
+		}
+		if keyMode != routing.UDPKeyFixed {
+			useL2 = profile.Reachable >= udpRouteL2RuleThreshold || profile.HasGeoIPDB
+		}
+	}
 	return &routeSnapshot{
 		cfg:        cfg,
 		routes:     routes,
 		generation: generation,
 		udpPlans:   plans,
+		udpKeyMode: keyMode,
+		udpFixed:   fixed,
 		useUDPL2:   useL2,
 	}
 }
@@ -105,9 +126,16 @@ func (s *state) resolveUDP(target netip.AddrPort) (session.Route, error) {
 	return *plan, nil
 }
 
+type udpLookupStats struct {
+	fixedHits   uint64
+	l1Hits      uint64
+	l2Hits      uint64
+	selectCalls uint64
+}
+
 type udpRouteEntry struct {
-	target netip.AddrPort
-	route  *session.Route
+	key   netip.AddrPort
+	route *session.Route
 }
 
 type udpRouteSet struct {
@@ -116,15 +144,16 @@ type udpRouteSet struct {
 }
 
 // udpRouteLookup is a goroutine-private UDP route resolver with a single atomic snapshot load,
-// an L1 most-recent target slot, and an on-demand 256-set x 2-way L2 cache.
+// an L1 most-recent key slot, and an on-demand 256-set x 2-way L2 cache.
 type udpRouteLookup struct {
-	state      *state
-	mode       udpCacheMode
-	seed       maphash.Seed
-	snap       *routeSnapshot
-	lastTarget netip.AddrPort
-	lastRoute  *session.Route
-	l2         *[udpRouteL2Sets]udpRouteSet
+	state     *state
+	mode      udpCacheMode
+	seed      maphash.Seed
+	snap      *routeSnapshot
+	lastKey   netip.AddrPort
+	lastRoute *session.Route
+	l2        *[udpRouteL2Sets]udpRouteSet
+	stats     *udpLookupStats
 }
 
 func (s *state) newUDPLookup() session.RouteLookup {
@@ -150,15 +179,31 @@ func (l *udpRouteLookup) enableL2(snap *routeSnapshot) bool {
 	}
 }
 
+func udpCacheKey(keyMode routing.UDPKeyMode, cacheMode udpCacheMode, realTarget netip.AddrPort) netip.AddrPort {
+	if cacheMode != udpCacheAuto {
+		return realTarget
+	}
+	switch keyMode {
+	case routing.UDPKeyIP:
+		// Preserve normalized IP and original IPv6 zone; omit port from cache key only.
+		return netip.AddrPortFrom(realTarget.Addr(), 0)
+	case routing.UDPKeyPort:
+		// Cache only by destination port.
+		return netip.AddrPortFrom(netip.Addr{}, realTarget.Port())
+	default:
+		return realTarget
+	}
+}
+
 func (l *udpRouteLookup) Resolve(target netip.AddrPort) (*session.Route, error) {
 	// Normalize IPv4-mapped IPv6 addresses while preserving IPv6 zone semantics.
-	target = netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
+	realTarget := netip.AddrPortFrom(target.Addr().Unmap(), target.Port())
 
 	snap := l.state.loadSnapshot()
 	useL2 := l.enableL2(snap)
 	if snap != l.snap {
 		l.snap = snap
-		l.lastTarget = netip.AddrPort{}
+		l.lastKey = netip.AddrPort{}
 		l.lastRoute = nil
 		if l.l2 != nil {
 			if useL2 {
@@ -170,44 +215,69 @@ func (l *udpRouteLookup) Resolve(target netip.AddrPort) (*session.Route, error) 
 	}
 
 	if l.mode == udpCacheTemplateOnly {
-		return l.state.selectUDPFromSnapshot(snap, target)
+		if l.stats != nil {
+			l.stats.selectCalls++
+		}
+		return l.state.selectUDPFromSnapshot(snap, realTarget)
 	}
 
-	// L1: most recent successful UDP target.
-	if l.lastRoute != nil && l.lastTarget == target {
+	if l.mode == udpCacheAuto && snap.udpKeyMode == routing.UDPKeyFixed && snap.udpFixed != nil {
+		if l.stats != nil {
+			l.stats.fixedHits++
+		}
+		return snap.udpFixed, nil
+	}
+
+	key := udpCacheKey(snap.udpKeyMode, l.mode, realTarget)
+
+	// L1: most recent successful UDP cache key.
+	if l.lastRoute != nil && l.lastKey == key {
+		if l.stats != nil {
+			l.stats.l1Hits++
+		}
 		return l.lastRoute, nil
 	}
 
 	// L2: 256-set x 2-way seeded hash table (allocated on demand when enabled).
 	var setIdx uint64
 	if useL2 {
-		setIdx = hashUDPTarget(l.seed, target) & (udpRouteL2Sets - 1)
+		setIdx = hashUDPKey(l.seed, snap.udpKeyMode, l.mode, key) & (udpRouteL2Sets - 1)
 		if l.l2 != nil {
 			set := &l.l2[setIdx]
-			if set.entries[0].route != nil && set.entries[0].target == target {
+			if set.entries[0].route != nil && set.entries[0].key == key {
 				route := set.entries[0].route
 				set.nextWay = 1
-				l.lastTarget = target
+				l.lastKey = key
 				l.lastRoute = route
+				if l.stats != nil {
+					l.stats.l2Hits++
+				}
 				return route, nil
 			}
-			if set.entries[1].route != nil && set.entries[1].target == target {
+			if set.entries[1].route != nil && set.entries[1].key == key {
 				route := set.entries[1].route
 				set.nextWay = 0
-				l.lastTarget = target
+				l.lastKey = key
 				l.lastRoute = route
+				if l.stats != nil {
+					l.stats.l2Hits++
+				}
 				return route, nil
 			}
 		}
 	}
 
-	route, err := l.state.selectUDPFromSnapshot(snap, target)
+	if l.stats != nil {
+		l.stats.selectCalls++
+	}
+	// Always pass the real target to routing.Table.Select on miss.
+	route, err := l.state.selectUDPFromSnapshot(snap, realTarget)
 	if err != nil {
 		// Cache only successful UDP route selections.
 		return nil, err
 	}
 
-	l.lastTarget = target
+	l.lastKey = key
 	l.lastRoute = route
 	if useL2 {
 		if l.l2 == nil {
@@ -215,10 +285,38 @@ func (l *udpRouteLookup) Resolve(target netip.AddrPort) (*session.Route, error) 
 		}
 		set := &l.l2[setIdx]
 		way := set.nextWay & 1
-		set.entries[way] = udpRouteEntry{target: target, route: route}
+		set.entries[way] = udpRouteEntry{key: key, route: route}
 		set.nextWay = way ^ 1
 	}
 	return route, nil
+}
+
+func hashUDPKey(seed maphash.Seed, keyMode routing.UDPKeyMode, cacheMode udpCacheMode, key netip.AddrPort) uint64 {
+	if cacheMode == udpCacheAuto {
+		switch keyMode {
+		case routing.UDPKeyIP:
+			addr := key.Addr()
+			if addr.Is4() {
+				a4 := addr.As4()
+				return maphash.Bytes(seed, a4[:])
+			}
+			if addr.Zone() == "" {
+				a16 := addr.As16()
+				return maphash.Bytes(seed, a16[:])
+			}
+			var h maphash.Hash
+			h.SetSeed(seed)
+			a16 := addr.As16()
+			h.Write(a16[:])
+			h.WriteString(addr.Zone())
+			return h.Sum64()
+		case routing.UDPKeyPort:
+			var port [2]byte
+			binary.BigEndian.PutUint16(port[:], key.Port())
+			return maphash.Bytes(seed, port[:])
+		}
+	}
+	return hashUDPTarget(seed, key)
 }
 
 func hashUDPTarget(seed maphash.Seed, ap netip.AddrPort) uint64 {

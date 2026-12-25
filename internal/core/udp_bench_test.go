@@ -181,6 +181,112 @@ func BenchmarkUDPRoute(b *testing.B) {
 			}
 		})
 	}
+
+	// Matrix covering rotating ports across 1, 128, and 4096 distinct IPs on 64 IP-only CIDR rules.
+	st64 := makeBenchUDPState(b, 64, false)
+	for _, ipCount := range []int{1, 128, 4096} {
+		rotTargets := makeRotatingPortTargets(ipCount, 4096)
+		b.Run(fmt.Sprintf("mode=auto/rules=64/ips=%d/ports=4096", ipCount), func(b *testing.B) {
+			lookup := st64.newUDPLookupWithMode(udpCacheAuto)
+			for _, t := range rotTargets {
+				if _, err := lookup.Resolve(t); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				t := rotTargets[i%len(rotTargets)]
+				i++
+				route, err := lookup.Resolve(t)
+				if err != nil || route.Name != "direct" {
+					b.Fatalf("route=%+v err=%v", route, err)
+				}
+			}
+		})
+	}
+
+	// Fixed-outbound rule set (TCP rules + unconditional UDP fallback).
+	stFixed := makeUDPTestState(b, config.Config{
+		Capture: config.Capture{Mode: "off"},
+		Outbounds: map[string]config.Outbound{
+			"direct": {Type: "direct"},
+			"proxy":  {Type: "socks5", Address: "127.0.0.1:1080", UDP: true},
+		},
+		Routing: config.Routing{
+			Rules: []config.Rule{
+				{Network: "tcp", CIDR: netip.MustParsePrefix("10.0.0.0/8"), Outbound: "proxy"},
+				{Outbound: "direct"},
+			},
+		},
+	}, 1, nil)
+	fixedTargets := makeRotatingPortTargets(4096, 4096)
+	b.Run("mode=auto/fixed/ips=4096/ports=4096", func(b *testing.B) {
+		lookup := stFixed.newUDPLookupWithMode(udpCacheAuto)
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			t := fixedTargets[i%len(fixedTargets)]
+			i++
+			route, err := lookup.Resolve(t)
+			if err != nil || route.Name != "direct" {
+				b.Fatalf("route=%+v err=%v", route, err)
+			}
+		}
+	})
+
+	// Port-only rule set across 4096 distinct IPs and 8 active ports.
+	portRules := make([]config.Rule, 0, 16)
+	for p := range 15 {
+		port := uint16(20000 + p)
+		portRules = append(portRules, config.Rule{Network: "udp", PortFirst: port, PortLast: port, Outbound: "proxy"})
+	}
+	portRules = append(portRules, config.Rule{Network: "udp", Outbound: "direct"})
+	stPortOnly := makeUDPTestState(b, config.Config{
+		Capture: config.Capture{Mode: "off"},
+		Outbounds: map[string]config.Outbound{
+			"direct": {Type: "direct"},
+			"proxy":  {Type: "socks5", Address: "127.0.0.1:1080", UDP: true},
+		},
+		Routing: config.Routing{Rules: portRules},
+	}, 1, nil)
+	portTargets := make([]netip.AddrPort, 4096)
+	for i := range portTargets {
+		b2 := byte((i >> 8) & 0xff)
+		b3 := byte(i & 0xff)
+		portTargets[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, b2, b3}), uint16(443+(i%8)))
+	}
+	b.Run("mode=auto/port-only/ips=4096/ports=8", func(b *testing.B) {
+		lookup := stPortOnly.newUDPLookupWithMode(udpCacheAuto)
+		for _, t := range portTargets {
+			_, _ = lookup.Resolve(t)
+		}
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			t := portTargets[i%len(portTargets)]
+			i++
+			route, err := lookup.Resolve(t)
+			if err != nil || route.Name != "direct" {
+				b.Fatalf("route=%+v err=%v", route, err)
+			}
+		}
+	})
+}
+
+func makeRotatingPortTargets(ipCount, total int) []netip.AddrPort {
+	if total < ipCount {
+		total = ipCount
+	}
+	targets := make([]netip.AddrPort, total)
+	for i := range total {
+		ipIdx := i % ipCount
+		b2 := byte((ipIdx >> 8) & 0xff)
+		b3 := byte(ipIdx & 0xff)
+		port := uint16(10000 + (i % 4096))
+		targets[i] = netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 18, b2, b3}), port)
+	}
+	return targets
 }
 
 func BenchmarkUDPRelayLoopback(b *testing.B) {

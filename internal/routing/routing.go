@@ -38,6 +38,29 @@ func Open(cfg config.Routing) (*Table, error) {
 }
 func (t *Table) Close() {}
 
+// UDPKeyMode describes the minimal target dimensions that can affect UDP route selection
+// across all reachable UDP-applicable rules in a Table.
+type UDPKeyMode uint8
+
+const (
+	// UDPKeyFull requires the full normalized target (IP, zone, and port).
+	UDPKeyFull UDPKeyMode = iota
+	// UDPKeyFixed means every UDP target resolves to FixedOutbound unconditionally.
+	UDPKeyFixed
+	// UDPKeyIP means reachable UDP rules depend only on IP (CIDR/GeoIP/private), not port.
+	UDPKeyIP
+	// UDPKeyPort means reachable UDP rules depend only on destination port, not IP.
+	UDPKeyPort
+)
+
+// UDPProfile summarizes the compiled dependency analysis of reachable UDP rules.
+type UDPProfile struct {
+	Mode          UDPKeyMode
+	FixedOutbound string
+	Reachable     int
+	HasGeoIPDB    bool
+}
+
 // RuleCount returns the total number of routing rules evaluated by Select.
 func (t *Table) RuleCount() int {
 	if t == nil {
@@ -46,21 +69,76 @@ func (t *Table) RuleCount() int {
 	return len(t.rules)
 }
 
-// HasUDPGeoIPDB reports whether any UDP-applicable rule uses a loaded GeoIP database
-// (excluding the built-in prefix-only "private" matcher).
-func (t *Table) HasUDPGeoIPDB() bool {
-	if t == nil || len(t.db) == 0 {
-		return false
+// UDPProfile analyzes reachable UDP rules in evaluation order, skipping TCP-only rules
+// and stopping at the first unconditional UDP rule. Only compiled match fields are inspected.
+func (t *Table) UDPProfile() UDPProfile {
+	if t == nil {
+		return UDPProfile{Mode: UDPKeyFull}
 	}
+	var (
+		usesIP           bool
+		usesPort         bool
+		hasGeoIPDB       bool
+		hasUnconditional bool
+		reachable        int
+		singleOutbound   string
+		sameOutbound     = true
+	)
 	for _, r := range t.rules {
 		if r.Network != "" && r.Network != "udp" {
 			continue
 		}
-		if r.GeoIP != "" && r.GeoIP != "private" && t.db[r.GeoIP] != nil {
-			return true
+		reachable++
+		if reachable == 1 {
+			singleOutbound = r.Outbound
+		} else if r.Outbound != singleOutbound {
+			sameOutbound = false
+		}
+		ruleUsesIP := r.CIDR.IsValid() || r.GeoIP != ""
+		ruleUsesPort := r.PortFirst != 0
+		if r.GeoIP != "" && r.GeoIP != "private" && t.db != nil && t.db[r.GeoIP] != nil {
+			hasGeoIPDB = true
+		}
+		if !ruleUsesIP && !ruleUsesPort {
+			hasUnconditional = true
+			break
+		}
+		if ruleUsesIP {
+			usesIP = true
+		}
+		if ruleUsesPort {
+			usesPort = true
 		}
 	}
-	return false
+	if reachable == 0 {
+		return UDPProfile{Mode: UDPKeyFull}
+	}
+	if hasUnconditional && sameOutbound {
+		return UDPProfile{
+			Mode:          UDPKeyFixed,
+			FixedOutbound: singleOutbound,
+			Reachable:     reachable,
+			HasGeoIPDB:    hasGeoIPDB,
+		}
+	}
+	mode := UDPKeyFull
+	switch {
+	case usesIP && !usesPort:
+		mode = UDPKeyIP
+	case !usesIP && usesPort:
+		mode = UDPKeyPort
+	}
+	return UDPProfile{
+		Mode:       mode,
+		Reachable:  reachable,
+		HasGeoIPDB: hasGeoIPDB,
+	}
+}
+
+// HasUDPGeoIPDB reports whether any reachable UDP-applicable rule uses a loaded GeoIP database
+// (excluding the built-in prefix-only "private" matcher).
+func (t *Table) HasUDPGeoIPDB() bool {
+	return t.UDPProfile().HasGeoIPDB
 }
 func (t *Table) Select(target netip.AddrPort, network string) (string, error) {
 	ip := target.Addr().Unmap().WithZone("")
