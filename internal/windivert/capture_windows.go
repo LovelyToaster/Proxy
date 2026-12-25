@@ -95,6 +95,7 @@ type Capture struct {
 	receivedPackets    atomic.Uint64
 	sentBatches        atomic.Uint64
 	sentPackets        atomic.Uint64
+	diag               batchDiag
 }
 
 func StartCapture(c config.Capture, upstreamSets ...map[string]config.Outbound) (*Capture, error) {
@@ -364,6 +365,7 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 	for {
 		var size uint32
 		addressBytes := uint32(len(addresses) * 80)
+		recvStart := diagNow()
 		ok, _, err := g.lib.recvEx.Call(handle, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)), uintptr(unsafe.Pointer(&size)), 0,
 			uintptr(unsafe.Pointer(&addresses[0])), uintptr(unsafe.Pointer(&addressBytes)), 0)
 		if ok == 0 {
@@ -383,9 +385,23 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 		}
 		g.receivedBatches.Add(1)
 		g.receivedPackets.Add(uint64(len(packets)))
+		if diagEnabled {
+			g.diag.onRecv(uint64(size), uint64(len(packets)), diagNow()-recvStart)
+		}
+		var (
+			diagEligible = diagEnabled && len(packets) > 0
+			diagTarget   uint8 // 0=unset, 1=passthrough, 2=injected
+			diagCopied   uint64
+		)
 		for _, captured := range packets {
+			procStart := diagNow()
 			raw, address := captured.data, captured.address
 			if g.closing.Load() {
+				if diagEnabled {
+					diagEligible = false
+					diagCopied += uint64(len(raw))
+					g.diag.onPacket(true, false, false, false, false, diagNow()-procStart)
+				}
 				if err := emitTo(passthrough, raw, &address, false); err != nil {
 					g.setErr(err)
 					return
@@ -396,16 +412,25 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 			if !g.closing.Load() && !isNonFragmentPacket(raw) {
 				assembled, held, waiting, err := g.fragments.Add(raw, address, time.Now())
 				if err != nil && !errors.Is(err, errProtected) {
+					if diagEnabled {
+						diagEligible = false
+						g.diag.onPacket(false, false, false, true, true, diagNow()-procStart)
+					}
 					g.packetDrops.Add(1)
 					continue
 				}
 				if waiting {
+					if diagEnabled {
+						diagEligible = false
+						g.diag.onPacket(false, false, true, false, true, diagNow()-procStart)
+					}
 					continue
 				}
 				if err == nil {
 					raw, originals = assembled, held
 					if len(originals) > 0 {
 						address = originals[0].address
+						diagEligible = false
 					}
 				}
 			}
@@ -419,10 +444,18 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 						if count == 1 || count&(count-1) == 0 {
 							logging.Warnf("WinDivert unsupported IPv6 next-header=%d dropped=%d", unknown, count)
 						}
+						if diagEnabled {
+							diagEligible = false
+							g.diag.onPacket(false, false, false, true, false, diagNow()-procStart)
+						}
 						g.packetDrops.Add(1)
 						continue
 					}
 				} else {
+					if diagEnabled {
+						diagEligible = false
+						g.diag.onPacket(false, false, false, true, false, diagNow()-procStart)
+					}
 					g.packetDrops.Add(1)
 					continue
 				}
@@ -436,10 +469,21 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 				}
 			}
 			if consumed {
+				if diagEnabled {
+					diagEligible = false
+					g.diag.onPacket(false, false, true, false, len(originals) > 0, diagNow()-procStart)
+				}
 				continue
 			}
 			if !rewritten && len(originals) > 0 {
+				if diagEnabled {
+					diagEligible = false
+					g.diag.onPacket(true, false, false, false, true, diagNow()-procStart)
+				}
 				for _, original := range originals {
+					if diagEnabled {
+						diagCopied += uint64(len(original.data))
+					}
 					if err := emitTo(passthrough, original.data, &original.address, false); err != nil {
 						g.setErr(err)
 						return
@@ -451,12 +495,26 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 			if rewritten {
 				targetBatch = injected
 			}
+			if diagEnabled {
+				var kind uint8 = 1
+				if targetBatch != passthrough {
+					kind = 2
+				}
+				if diagTarget == 0 {
+					diagTarget = kind
+				} else if diagTarget != kind {
+					diagEligible = false
+				}
+				diagCopied += uint64(len(raw))
+				g.diag.onPacket(!rewritten, rewritten, false, false, len(originals) > 0, diagNow()-procStart)
+			}
 			if err := emitTo(targetBatch, raw, &address, needsCsum); err != nil {
 				g.setErr(err)
 				return
 			}
 		}
 		// Flush even a single packet immediately; do not wait for the next receive.
+		sendStart := diagNow()
 		if err := passthrough.flush(); err != nil {
 			g.setErr(err)
 			return
@@ -467,6 +525,9 @@ func (g *Capture) runHandle(handle uintptr, done chan struct{}, external bool, p
 				return
 			}
 		}
+		if diagEnabled {
+			g.diag.onBatchDecision(diagEligible && diagTarget != 0, uint64(len(packets)), diagCopied, false, diagNow()-sendStart)
+		}
 	}
 }
 
@@ -476,9 +537,11 @@ func (g *Capture) PacketStats() map[string]any {
 		headers[fmt.Sprint(key)] = value.(*atomic.Uint64).Load()
 		return true
 	})
-	return map[string]any{"scope": g.config.Scope, "packet_dropped": g.packetDrops.Load(), "unknown_ipv6_next_headers": headers,
+	stats := map[string]any{"scope": g.config.Scope, "packet_dropped": g.packetDrops.Load(), "unknown_ipv6_next_headers": headers,
 		"recv_batches": g.receivedBatches.Load(), "recv_packets": g.receivedPackets.Load(),
 		"send_batches": g.sentBatches.Load(), "send_packets": g.sentPackets.Load()}
+	g.diag.addToStats(stats)
+	return stats
 }
 
 func loopback(ip netip.Addr) netip.Addr {

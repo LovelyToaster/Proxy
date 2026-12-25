@@ -52,6 +52,7 @@ try {
         $procLog = Join-Path $lab "process-$($children.Count).log"
         $stdout = "$procLog.stdout"
         $process = Start-Process -FilePath $Binary -ArgumentList $Arguments -RedirectStandardError $procLog -RedirectStandardOutput $stdout -PassThru -WindowStyle Hidden
+        $null = $process.Handle
         $children.Add($process)
         for ($i = 0; $i -lt 120; $i++) {
             if ($process.HasExited) { throw ((Get-Content -LiteralPath $procLog, $stdout) -join [Environment]::NewLine) }
