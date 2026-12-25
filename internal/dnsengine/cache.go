@@ -2,7 +2,6 @@ package dnsengine
 
 import (
 	"encoding/binary"
-	"math"
 	"time"
 
 	"github.com/miekg/dns"
@@ -109,14 +108,7 @@ func cacheAge(now, stored time.Time) uint32 {
 }
 
 func isSnapshotExpired(stored time.Time, ttl uint32, now time.Time, stale staleOptions) bool {
-	if stale.enabled && stale.staleTTL == 0 {
-		return false
-	}
-	staleLimit := ttl
-	if stale.enabled {
-		staleLimit += uint32(math.Ceil(stale.staleTTL.Seconds()))
-	}
-	return cacheAge(now, stored) >= staleLimit
+	return isEntryFinalExpired(stored, ttl, false, stale, now)
 }
 
 func (v *cacheValue) evaluate(query *dns.Msg, now time.Time, stale staleOptions) (*dns.Msg, entryState) {
@@ -128,19 +120,16 @@ func (v *cacheValue) evaluate(query *dns.Msg, now time.Time, stale staleOptions)
 		eachRR(result, func(rr dns.RR) { rr.Header().Ttl -= min(age, rr.Header().Ttl) })
 		return result, entryFresh
 	}
-	if !v.negative && stale.enabled {
-		staleLimit := v.ttl + uint32(math.Ceil(stale.staleTTL.Seconds()))
-		if stale.staleTTL == 0 || age < staleLimit {
-			result := v.response.Copy()
-			result.Id = query.Id
-			result.Question = append(result.Question[:0], query.Question...)
-			serveTTL := stale.serveTTL
-			if serveTTL == 0 {
-				serveTTL = 5
-			}
-			eachRR(result, func(rr dns.RR) { rr.Header().Ttl = serveTTL })
-			return result, entryStale
+	if !v.negative && stale.enabled && !isEntryFinalExpired(v.stored, v.ttl, false, stale, now) {
+		result := v.response.Copy()
+		result.Id = query.Id
+		result.Question = append(result.Question[:0], query.Question...)
+		serveTTL := stale.serveTTL
+		if serveTTL == 0 {
+			serveTTL = 5
 		}
+		eachRR(result, func(rr dns.RR) { rr.Header().Ttl = serveTTL })
+		return result, entryStale
 	}
 	return nil, entryMiss
 }
@@ -224,14 +213,14 @@ func cacheTTL(response *dns.Msg, qtype uint16, negativeTTL uint32) (uint32, putR
 	return ttl, rejectNone
 }
 
-func prepareCacheValue(key cacheKey, response *dns.Msg, now time.Time, negativeTTL uint32) (*cacheValue, putRejectReason) {
+func prepareCacheValue(key cacheKey, response *dns.Msg, now time.Time, negativeTTL uint32) (cacheValue, putRejectReason) {
 	size := response.Len()
 	if size > 16384 {
-		return nil, rejectUncacheable
+		return cacheValue{}, rejectUncacheable
 	}
 	ttl, reason := cacheTTL(response, key.question.Qtype, negativeTTL)
 	if ttl == 0 {
-		return nil, reason
+		return cacheValue{}, reason
 	}
 	copyMsg := response.Copy()
 	if len(copyMsg.Extra) > 0 {
@@ -247,7 +236,7 @@ func prepareCacheValue(key cacheKey, response *dns.Msg, now time.Time, negativeT
 	if negative {
 		eachRR(copyMsg, func(rr dns.RR) { rr.Header().Ttl = min(ttl, rr.Header().Ttl) })
 	}
-	return &cacheValue{
+	return cacheValue{
 		key:      key,
 		response: copyMsg,
 		stored:   now,

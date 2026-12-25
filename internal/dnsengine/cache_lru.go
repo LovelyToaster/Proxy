@@ -8,6 +8,12 @@ import (
 	"github.com/miekg/dns"
 )
 
+type lruEntry struct {
+	value cacheValue
+	elem  *list.Element
+	exp   expiryNode[*lruEntry]
+}
+
 type lruCache struct {
 	mu          sync.Mutex
 	max         int
@@ -16,6 +22,7 @@ type lruCache struct {
 	stale       staleOptions
 	items       map[cacheKey]*list.Element
 	lru         list.List
+	expiry      expiryHeap[*lruEntry]
 }
 
 func newLRUCache(maximum int, stale staleOptions) *lruCache {
@@ -62,6 +69,12 @@ func (c *lruCache) retain(keys map[cacheKey]struct{}) (kept, removed int) {
 func (c *lruCache) clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.expiry.clear()
+	for e := c.lru.Front(); e != nil; e = e.Next() {
+		item := e.Value.(*lruEntry)
+		item.value = cacheValue{}
+		item.elem = nil
+	}
 	clear(c.items)
 	c.lru.Init()
 	c.bytes = 0
@@ -70,18 +83,33 @@ func (c *lruCache) clear() {
 func (c *lruCache) get(key cacheKey, query *dns.Msg, now time.Time) (*dns.Msg, entryState) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entry := c.items[key]
-	if entry == nil {
+	elem := c.items[key]
+	if elem == nil {
 		return nil, entryMiss
 	}
-	value := entry.Value.(*cacheValue)
-	msg, state := value.evaluate(query, now, c.stale)
+	entry := elem.Value.(*lruEntry)
+	msg, state := entry.value.evaluate(query, now, c.stale)
 	if state == entryMiss {
-		c.remove(entry)
+		c.remove(elem)
 		return nil, entryMiss
 	}
-	c.lru.MoveToFront(entry)
+	c.lru.MoveToFront(elem)
 	return msg, state
+}
+
+func (c *lruCache) evictExpiredFor(netEntries, netBytes int, now time.Time) {
+	for len(c.items)+netEntries > c.max || c.bytes+netBytes > cacheByteLimit {
+		expired, ok := c.expiry.peekExpired(now)
+		if !ok {
+			return
+		}
+		c.remove(expired.elem)
+	}
+}
+
+func (c *lruCache) upsertExpiry(entry *lruEntry) {
+	expAt, finite := finalExpiryTime(entry.value.stored, entry.value.ttl, entry.value.negative, c.stale)
+	c.expiry.upsert(&entry.exp, entry, expAt, finite)
 }
 
 func (c *lruCache) put(key cacheKey, response *dns.Msg, now time.Time) putRejectReason {
@@ -89,17 +117,36 @@ func (c *lruCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 		return rejectUncacheable
 	}
 	value, reason := prepareCacheValue(key, response, now, c.negativeTTL)
-	if value == nil {
+	if reason != rejectNone {
 		return reason
 	}
-	size := value.size
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if previous := c.items[key]; previous != nil {
-		c.remove(previous)
+
+	if prevElem := c.items[key]; prevElem != nil {
+		entry := prevElem.Value.(*lruEntry)
+		oldSize := entry.value.size
+		// Remove self from expiry heap before evicting expired entries under byte pressure.
+		c.expiry.remove(&entry.exp)
+		c.evictExpiredFor(0, value.size-oldSize, now)
+		c.bytes += value.size - oldSize
+		entry.value = value
+		c.lru.MoveToFront(prevElem)
+		c.upsertExpiry(entry)
+		for len(c.items) > c.max || c.bytes > cacheByteLimit {
+			c.remove(c.lru.Back())
+		}
+		return rejectNone
 	}
-	c.items[key] = c.lru.PushFront(value)
-	c.bytes += size
+
+	c.evictExpiredFor(1, value.size, now)
+	entry := &lruEntry{value: value}
+	entry.exp.index = -1
+	elem := c.lru.PushFront(entry)
+	entry.elem = elem
+	c.items[key] = elem
+	c.bytes += value.size
+	c.upsertExpiry(entry)
 	for len(c.items) > c.max || c.bytes > cacheByteLimit {
 		c.remove(c.lru.Back())
 	}
@@ -107,10 +154,16 @@ func (c *lruCache) put(key cacheKey, response *dns.Msg, now time.Time) putReject
 }
 
 func (c *lruCache) remove(item *list.Element) {
-	value := item.Value.(*cacheValue)
-	delete(c.items, value.key)
-	c.bytes -= value.size
+	if item == nil {
+		return
+	}
+	entry := item.Value.(*lruEntry)
+	delete(c.items, entry.value.key)
+	c.bytes -= entry.value.size
+	c.expiry.remove(&entry.exp)
 	c.lru.Remove(item)
+	entry.value = cacheValue{}
+	entry.elem = nil
 }
 
 func (c *lruCache) snapshot() []cacheSnapshot {
@@ -118,7 +171,7 @@ func (c *lruCache) snapshot() []cacheSnapshot {
 	defer c.mu.Unlock()
 	res := make([]cacheSnapshot, 0, len(c.items))
 	for e := c.lru.Front(); e != nil; e = e.Next() {
-		val := e.Value.(*cacheValue)
+		val := &e.Value.(*lruEntry).value
 		if val.response == nil || val.negative {
 			continue
 		}
@@ -150,15 +203,21 @@ func (c *lruCache) restore(items []cacheSnapshot, now time.Time) {
 		if previous := c.items[item.Key]; previous != nil {
 			c.remove(previous)
 		}
-		val := &cacheValue{
+		c.evictExpiredFor(1, size, now)
+		val := cacheValue{
 			key:      item.Key,
 			response: item.Response,
 			stored:   item.Stored,
 			ttl:      item.TTL,
 			size:     size,
 		}
-		c.items[item.Key] = c.lru.PushFront(val)
+		entry := &lruEntry{value: val}
+		entry.exp.index = -1
+		elem := c.lru.PushFront(entry)
+		entry.elem = elem
+		c.items[item.Key] = elem
 		c.bytes += size
+		c.upsertExpiry(entry)
 		for len(c.items) > c.max || c.bytes > cacheByteLimit {
 			c.remove(c.lru.Back())
 		}

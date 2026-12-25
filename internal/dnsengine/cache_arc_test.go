@@ -2,6 +2,7 @@ package dnsengine
 
 import (
 	"bytes"
+	"container/list"
 	"fmt"
 	"testing"
 	"time"
@@ -368,6 +369,53 @@ func assertARCInvariants(t *testing.T, c *arcCache) {
 	if len(c.items) != t1+t2+b1+b2 {
 		t.Fatalf("ARC invariant violated: len(items)=%d != lists=%d", len(c.items), t1+t2+b1+b2)
 	}
+	if c.bytes < 0 || c.bytes > cacheByteLimit {
+		t.Fatalf("ARC invariant violated: bytes=%d out of range", c.bytes)
+	}
+	var sumBytes, finiteCount int
+	checkLive := func(l *list.List, wantLoc arcLocation) {
+		for e := l.Front(); e != nil; e = e.Next() {
+			entry := e.Value.(*arcEntry)
+			if entry.loc != wantLoc || entry.elem != e || c.items[entry.key] != e || entry.value == nil {
+				t.Fatalf("ARC live entry corrupted for %v: loc=%v want=%v elemOK=%v val=%v",
+					entry.key, entry.loc, wantLoc, entry.elem == e, entry.value != nil)
+			}
+			sumBytes += entry.value.size
+			expAt, finite := finalExpiryTime(entry.value.stored, entry.value.ttl, entry.value.negative, c.stale)
+			if finite {
+				finiteCount++
+				if entry.exp.index < 0 || !entry.exp.expiresAt.Equal(expAt) || entry.exp.owner != entry {
+					t.Fatalf("ARC expiry node mismatch for %v: idx=%d exp=%v want=%v",
+						entry.key, entry.exp.index, entry.exp.expiresAt, expAt)
+				}
+			} else if entry.exp.index != -1 {
+				t.Fatalf("ARC infinite-stale entry should not be indexed: idx=%d", entry.exp.index)
+			}
+		}
+	}
+	checkGhost := func(l *list.List, wantLoc arcLocation) {
+		for e := l.Front(); e != nil; e = e.Next() {
+			entry := e.Value.(*arcEntry)
+			if entry.loc != wantLoc || entry.elem != e || c.items[entry.key] != e || entry.value != nil {
+				t.Fatalf("ARC ghost entry corrupted for %v: loc=%v want=%v elemOK=%v val=%v",
+					entry.key, entry.loc, wantLoc, entry.elem == e, entry.value != nil)
+			}
+			if entry.exp.index != -1 || entry.exp.owner != nil {
+				t.Fatalf("ARC ghost entry still indexed in expiry heap: idx=%d", entry.exp.index)
+			}
+		}
+	}
+	checkLive(&c.t1, locT1)
+	checkLive(&c.t2, locT2)
+	checkGhost(&c.b1, locB1)
+	checkGhost(&c.b2, locB2)
+	if sumBytes != c.bytes {
+		t.Fatalf("ARC bytes=%d != real sum=%d", c.bytes, sumBytes)
+	}
+	if c.expiry.len() != finiteCount {
+		t.Fatalf("ARC expiry heap len=%d != finiteCount=%d", c.expiry.len(), finiteCount)
+	}
+	assertExpiryHeapInvariants(t, &c.expiry)
 }
 
 func TestARCRecoversCapacityAfterExpiration(t *testing.T) {
@@ -540,5 +588,104 @@ func TestCacheAgeClockSkew(t *testing.T) {
 	lruRestored.restore(loaded, past)
 	if lruRestored.size() != 1 {
 		t.Fatalf("expected LRU restore to keep entry under backward clock skew, got %d", lruRestored.size())
+	}
+}
+
+func TestARCExpiryDoesNotTouchGhostsOrP(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(65 * time.Second)
+
+	c := newARCCache(8, staleOptions{})
+	c.negativeTTL = 60
+
+	// Put 4 valid items promoted to T2, 2 expired items promoted to T2, 2 expired items in T1.
+	var valid []cacheFixture
+	for i := range 4 {
+		f := makeCacheFixture(fmt.Sprintf("v-t2-%d.test.", i), 3600, false)
+		c.put(f.key, f.resp, t0)
+		c.get(f.key, f.req, t0.Add(time.Second))
+		valid = append(valid, f)
+	}
+	for i := range 2 {
+		f := makeCacheFixture(fmt.Sprintf("e-t2-%d.test.", i), 60, true)
+		c.put(f.key, f.resp, t0)
+		c.get(f.key, f.req, t0.Add(time.Second))
+	}
+	for i := range 2 {
+		f := makeCacheFixture(fmt.Sprintf("e-t1-%d.test.", i), 60, true)
+		c.put(f.key, f.resp, t0)
+	}
+	assertARCInvariants(t, c)
+	pBefore := c.p
+
+	// Insert 4 new keys at t1: all 4 expired entries (2 from T1, 2 from T2) should be evicted
+	// WITHOUT entering B1/B2 and WITHOUT changing p!
+	for i := range 4 {
+		f := makeCacheFixture(fmt.Sprintf("fresh-%d.test.", i), 3600, false)
+		c.put(f.key, f.resp, t1)
+		assertARCInvariants(t, c)
+	}
+	if c.b1.Len() != 0 || c.b2.Len() != 0 {
+		t.Fatalf("natural expiry must not populate ghosts: b1=%d b2=%d", c.b1.Len(), c.b2.Len())
+	}
+	if c.p != pBefore {
+		t.Fatalf("natural expiry must not change p: got=%f want=%f", c.p, pBefore)
+	}
+	if kept := countValidSurvivors(c, valid, t1); kept != len(valid) {
+		t.Fatalf("valid T2 entries lost: kept=%d/%d", kept, len(valid))
+	}
+
+	// Next insert has all valid items: must fall back to original ARC eviction (creating a ghost).
+	overflow := makeCacheFixture("overflow.test.", 3600, false)
+	c.put(overflow.key, overflow.resp, t1)
+	assertARCInvariants(t, c)
+	if c.b1.Len()+c.b2.Len() != 1 {
+		t.Fatalf("all-valid eviction should create 1 ghost, got b1=%d b2=%d", c.b1.Len(), c.b2.Len())
+	}
+
+	// Repeated clear and same-key refresh must keep invariants intact.
+	c.put(valid[0].key, makeTestMsg("v-t2-0.test.", 7200), t1.Add(time.Second))
+	assertARCInvariants(t, c)
+	c.clear()
+	assertARCInvariants(t, c)
+	c.clear()
+	assertARCInvariants(t, c)
+}
+
+func TestARCGhostHitStillAdaptsPAndPrefersExpired(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(65 * time.Second)
+
+	c := newARCCache(4, staleOptions{})
+	c.negativeTTL = 60
+
+	// Fill 4 valid items and evict item 0 to B1 via item 4 (an expiring negative item).
+	k0 := makeCacheFixture("g0.test.", 3600, false)
+	k1 := makeCacheFixture("g1.test.", 3600, false)
+	k2 := makeCacheFixture("g2.test.", 3600, false)
+	k3 := makeCacheFixture("g3.test.", 3600, false)
+	for _, f := range []cacheFixture{k0, k1, k2, k3} {
+		c.put(f.key, f.resp, t0)
+	}
+	// Promote k3 to T2 so |T1|<c and the next miss triggers replace() moving k0 -> B1.
+	c.get(k3.key, k3.req, t0)
+	exp := makeCacheFixture("g-exp.test.", 60, true)
+	c.put(exp.key, exp.resp, t0) // evicts k0 -> B1
+	assertARCInvariants(t, c)
+	if c.b1.Len() != 1 {
+		t.Fatalf("expected k0 in B1, b1=%d", c.b1.Len())
+	}
+
+	// Now at t1 (exp is expired), re-insert k0 (B1 ghost hit):
+	// p must increase, AND exp must be evicted instead of valid k1/k2/k3!
+	c.put(k0.key, k0.resp, t1)
+	assertARCInvariants(t, c)
+	if c.p <= 0 {
+		t.Fatalf("B1 ghost hit did not adapt p: p=%f", c.p)
+	}
+	for _, f := range []cacheFixture{k0, k1, k2, k3} {
+		if _, st := c.get(f.key, f.req, t1); st != entryFresh {
+			t.Fatalf("valid item %s was evicted on ghost hit despite expired entry present", f.key.question.Name)
+		}
 	}
 }

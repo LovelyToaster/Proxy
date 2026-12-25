@@ -178,4 +178,39 @@ func TestConcurrentReloadAndFlush(t *testing.T) {
 		}
 	}
 	wg.Wait()
+	if arc, ok := e.cache.(*arcCache); ok {
+		assertARCInvariants(t, arc)
+	}
+}
+
+func TestConcurrentStaleRefreshAndExpiryInvariants(t *testing.T) {
+	stale := staleOptions{enabled: true, staleTTL: time.Hour, serveTTL: 5}
+	e := newTestEngine(&mockUpstream{fn: func(q *dns.Msg) (*dns.Msg, error) {
+		return generationReply(q, 9), nil
+	}}, stale)
+	defer e.Close()
+
+	// Preload stale entries and expired negative entries, then hammer concurrently with queries & refreshes.
+	old := time.Now().Add(-2 * time.Minute)
+	for i := range 32 {
+		q := new(dns.Msg).SetQuestion(fmt.Sprintf("ref-%d.test.", i), dns.TypeA)
+		k, _ := makeKey("default", q)
+		e.cache.put(k, generationReply(q, 1), old)
+	}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 64 {
+				q := new(dns.Msg).SetQuestion(fmt.Sprintf("ref-%d.test.", (id*7+i)%48), dns.TypeA)
+				_ = e.handle(q)
+			}
+		}(g)
+	}
+	wg.Wait()
+	e.current().live.Wait()
+	if arc, ok := e.cache.(*arcCache); ok {
+		assertARCInvariants(t, arc)
+	}
 }

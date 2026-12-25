@@ -393,3 +393,53 @@ func TestPersistSkipsNegativeEntries(t *testing.T) {
 		})
 	}
 }
+
+func TestPersistRestoreRebuildsExpiryIndex(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	shortF := makeCacheFixture("short.test.", 30, false)
+	longF1 := makeCacheFixture("long1.test.", 3600, false)
+	longF2 := makeCacheFixture("long2.test.", 3600, false)
+	newF := makeCacheFixture("new.test.", 3600, false)
+
+	// Persist at t0; restore at t0+5s (all valid at restore time).
+	entries := []cacheSnapshot{
+		{Key: longF1.key, Response: longF1.resp, Stored: t0, TTL: 3600, Frequent: true},
+		{Key: longF2.key, Response: longF2.resp, Stored: t0, TTL: 3600, Frequent: false},
+		{Key: shortF.key, Response: shortF.resp, Stored: t0, TTL: 30, Frequent: true},
+	}
+	var buf bytes.Buffer
+	if err := savePersist(&buf, entries); err != nil {
+		t.Fatal(err)
+	}
+	tRestore := t0.Add(5 * time.Second)
+	loaded, err := loadPersist(bytes.NewReader(buf.Bytes()), tRestore, staleOptions{})
+	if err != nil || len(loaded) != 3 {
+		t.Fatalf("loadPersist: len=%d err=%v", len(loaded), err)
+	}
+
+	tInsert := t0.Add(35 * time.Second) // shortF is now expired, longF1/longF2 still valid
+	for _, algo := range []string{"arc", "lru"} {
+		t.Run(algo, func(t *testing.T) {
+			c := newCacheWithOptions(cacheOptions{algorithm: algo, maxEntries: 3})
+			c.restore(loaded, tRestore)
+			if arc, ok := c.(*arcCache); ok {
+				assertARCInvariants(t, arc)
+			} else if lru, ok := c.(*lruCache); ok {
+				assertLRUInvariants(t, lru)
+			}
+
+			// Inserting newF at tInsert must evict shortF (expired) even though shortF was newest/frequent!
+			c.put(newF.key, newF.resp, tInsert)
+			if arc, ok := c.(*arcCache); ok {
+				assertARCInvariants(t, arc)
+			} else if lru, ok := c.(*lruCache); ok {
+				assertLRUInvariants(t, lru)
+			}
+			for _, keep := range []cacheFixture{longF1, longF2, newF} {
+				if _, st := c.get(keep.key, keep.req, tInsert); st != entryFresh {
+					t.Fatalf("expected %s to survive after restored-expiry eviction, got %v", keep.key.question.Name, st)
+				}
+			}
+		})
+	}
+}
