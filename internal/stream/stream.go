@@ -14,12 +14,25 @@ type Conn interface {
 	CloseWrite() error
 }
 
-var copyBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, 256<<10)
-		return &b
-	},
-}
+const (
+	idleCopyBufSize  = 4 << 10
+	burstCopyBufSize = 128 << 10
+)
+
+var (
+	idleBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, idleCopyBufSize)
+			return &b
+		},
+	}
+	burstBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, burstCopyBufSize)
+			return &b
+		},
+	}
+)
 
 func Relay(client, server Conn, idle time.Duration) error {
 	var touch func()
@@ -44,19 +57,7 @@ func Relay(client, server Conn, idle time.Duration) error {
 	copyHalf := func(dst, src Conn) error {
 		handled, err := trySplice(dst, src, touch)
 		if !handled {
-			var reader io.Reader = src
-			if touch != nil {
-				reader = activeReader{Reader: src, touch: touch}
-			}
-			_, isWriterTo := reader.(io.WriterTo)
-			_, isReaderFrom := dst.(io.ReaderFrom)
-			if isWriterTo || isReaderFrom {
-				_, err = io.Copy(dst, reader)
-			} else {
-				bufPtr := copyBufPool.Get().(*[]byte)
-				_, err = io.CopyBuffer(dst, reader, *bufPtr)
-				copyBufPool.Put(bufPtr)
-			}
+			err = copyAdaptive(dst, src, touch)
 		}
 		if err != nil {
 			dst.Close()
@@ -71,15 +72,49 @@ func Relay(client, server Conn, idle time.Duration) error {
 	return errors.Join(err, <-done)
 }
 
-type activeReader struct {
-	io.Reader
-	touch func()
-}
+// copyAdaptive copies from src to dst using a small pooled buffer while idle or transferring
+// small messages, promoting on demand to a larger pooled burst buffer when reads fill the
+// small buffer, and demoting back when reads fall below the idle buffer size.
+func copyAdaptive(dst io.Writer, src io.Reader, touch func()) error {
+	bufPtr := idleBufPool.Get().(*[]byte)
+	burst := false
+	defer func() {
+		if burst {
+			burstBufPool.Put(bufPtr)
+		} else {
+			idleBufPool.Put(bufPtr)
+		}
+	}()
 
-func (r activeReader) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	if n != 0 {
-		r.touch()
+	for {
+		buf := *bufPtr
+		nr, er := src.Read(buf)
+		if nr > 0 {
+			if touch != nil {
+				touch()
+			}
+			nw, ew := dst.Write(buf[:nr])
+			if ew != nil {
+				return ew
+			}
+			if nw != nr {
+				return io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er == io.EOF {
+				return nil
+			}
+			return er
+		}
+		if !burst && nr == len(buf) {
+			idleBufPool.Put(bufPtr)
+			bufPtr = burstBufPool.Get().(*[]byte)
+			burst = true
+		} else if burst && nr < idleCopyBufSize {
+			burstBufPool.Put(bufPtr)
+			bufPtr = idleBufPool.Get().(*[]byte)
+			burst = false
+		}
 	}
-	return n, err
 }

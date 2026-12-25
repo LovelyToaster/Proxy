@@ -2,11 +2,13 @@ package stream
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -297,6 +299,172 @@ func TestRelayFallbackNonInterfaceConn(t *testing.T) {
 	}
 }
 
+func TestRelayShortAndFailureExit(t *testing.T) {
+	// Short stream with immediate half-close on both sides.
+	c1, s1 := rawTCPLoopbackPair(t)
+	c2, s2 := rawTCPLoopbackPair(t)
+	defer c1.Close()
+	defer s2.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- Relay(s1, c2, 2*time.Second) }()
+
+	if _, err := c1.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.CloseWrite()
+	got, err := io.ReadAll(s2)
+	if err != nil || string(got) != "hi" {
+		t.Fatalf("short stream got=%q err=%v", got, err)
+	}
+	if _, err := s2.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	_ = s2.CloseWrite()
+	gotBack, err := io.ReadAll(c1)
+	if err != nil || string(gotBack) != "ok" {
+		t.Fatalf("short reply got=%q err=%v", gotBack, err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("short Relay: %v", err)
+	}
+
+	// Abrupt reset on one side must terminate Relay promptly without leaking goroutines.
+	rc1, rs1 := rawTCPLoopbackPair(t)
+	rc2, rs2 := rawTCPLoopbackPair(t)
+	defer rs2.Close()
+	abortDone := make(chan error, 1)
+	go func() { abortDone <- Relay(rs1, rc2, 10*time.Second) }()
+	_ = rc1.SetLinger(0)
+	_ = rc1.Close()
+	select {
+	case <-abortDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Relay did not exit after abrupt peer reset")
+	}
+}
+
+func TestRelayAdaptivePromoteDemoteAndBurst(t *testing.T) {
+	// Verify: small header -> large burst (> 256 KiB, triggers promote to 128 KiB) -> small tail (triggers demote to 4 KiB) -> second burst.
+	c1, s1 := rawTCPLoopbackPair(t)
+	c2, s2 := rawTCPLoopbackPair(t)
+	defer c1.Close()
+	defer s2.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- Relay(s1, c2, 5*time.Second) }()
+
+	burst1 := make([]byte, 300<<10)
+	burst2 := make([]byte, 200<<10)
+	for i := range burst1 {
+		burst1[i] = byte(i*13 + 5)
+	}
+	for i := range burst2 {
+		burst2[i] = byte(i*29 + 11)
+	}
+	want := make([]byte, 0, 10+len(burst1)+5+len(burst2))
+	want = append(want, []byte("head-hello")...)
+	want = append(want, burst1...)
+	want = append(want, []byte("small")...)
+	want = append(want, burst2...)
+
+	go func() {
+		_, _ = c1.Write([]byte("head-hello"))
+		time.Sleep(15 * time.Millisecond)
+		_, _ = c1.Write(burst1)
+		time.Sleep(15 * time.Millisecond)
+		_, _ = c1.Write([]byte("small"))
+		time.Sleep(15 * time.Millisecond)
+		_, _ = c1.Write(burst2)
+		_ = c1.CloseWrite()
+	}()
+
+	got, err := io.ReadAll(s2)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("adaptive burst mismatch: got len=%d want len=%d err=%v", len(got), len(want), err)
+	}
+	_ = s2.CloseWrite()
+	if err := <-done; err != nil {
+		t.Fatalf("Relay: %v", err)
+	}
+}
+
+func BenchmarkRelayTCPMultiStream(b *testing.B) {
+	const (
+		blockSize = 256 << 10
+		totalSize = 16 << 20 // 16 MiB per stream per op
+	)
+	payload := bytes.Repeat([]byte("m"), blockSize)
+
+	for _, streams := range []int{1, 4} {
+		b.Run(fmt.Sprintf("streams=%d", streams), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(totalSize * streams))
+			for b.Loop() {
+				var wg sync.WaitGroup
+				wg.Add(streams)
+				errCh := make(chan error, streams)
+				for range streams {
+					go func() {
+						defer wg.Done()
+						c1, s1 := rawTCPLoopbackPair(b)
+						c2, s2 := rawTCPLoopbackPair(b)
+						defer c1.Close()
+						defer s2.Close()
+
+						relayDone := make(chan error, 1)
+						go func() { relayDone <- Relay(s1, c2, 10*time.Second) }()
+
+						writerDone := make(chan error, 1)
+						go func() {
+							var werr error
+							for rem := totalSize; rem > 0; {
+								n := min(rem, len(payload))
+								wn, err := c1.Write(payload[:n])
+								rem -= wn
+								if err != nil {
+									werr = err
+									break
+								}
+							}
+							_ = c1.CloseWrite()
+							writerDone <- werr
+						}()
+
+						buf := make([]byte, blockSize)
+						var rerr error
+						for recvd := 0; recvd < totalSize; {
+							rn, err := s2.Read(buf)
+							recvd += rn
+							if err != nil {
+								if recvd < totalSize {
+									rerr = err
+								}
+								break
+							}
+						}
+						_ = s2.CloseWrite()
+						werr := <-writerDone
+						relErr := <-relayDone
+						if rerr != nil {
+							errCh <- rerr
+						} else if werr != nil {
+							errCh <- werr
+						} else if relErr != nil {
+							errCh <- relErr
+						}
+					}()
+				}
+				wg.Wait()
+				close(errCh)
+				for err := range errCh {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkRelay(b *testing.B) {
 	const chunk = 64 * 1024
 	payload := bytes.Repeat([]byte("a"), chunk)
@@ -327,6 +495,139 @@ func BenchmarkRelay(b *testing.B) {
 	_ = c1.CloseWrite()
 	_ = s2.CloseWrite()
 	<-done
+}
+
+type onlyWriter struct{ io.Writer }
+
+type testActiveReader struct {
+	io.Reader
+	touch func()
+}
+
+func (r testActiveReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n != 0 {
+		r.touch()
+	}
+	return n, err
+}
+
+func relayWithBufSize(client, server Conn, idle time.Duration, bufSize int) error {
+	var touch func()
+	if idle > 0 {
+		throttle := min(time.Second, idle/4)
+		var lastTouch atomic.Int64
+		touch = func() {
+			now := time.Now()
+			nowNano := now.UnixNano()
+			prev := lastTouch.Load()
+			if prev != 0 && nowNano-prev < int64(throttle) {
+				return
+			}
+			if lastTouch.CompareAndSwap(prev, nowNano) {
+				deadline := now.Add(idle)
+				_ = client.SetDeadline(deadline)
+				_ = server.SetDeadline(deadline)
+			}
+		}
+		touch()
+	}
+	copyHalf := func(dst, src Conn) error {
+		buf := make([]byte, bufSize)
+		var reader io.Reader = src
+		if touch != nil {
+			reader = testActiveReader{Reader: src, touch: touch}
+		}
+		_, err := io.CopyBuffer(onlyWriter{dst}, reader, buf)
+		if err != nil {
+			dst.Close()
+			src.Close()
+			return err
+		}
+		return dst.CloseWrite()
+	}
+	done := make(chan error, 1)
+	go func() { done <- copyHalf(server, client) }()
+	err := copyHalf(client, server)
+	return errors.Join(err, <-done)
+}
+
+func BenchmarkRelayTCPGranularity(b *testing.B) {
+	const (
+		blockSize = 256 << 10
+		totalSize = 32 << 20 // 32 MiB per stream
+	)
+	payload := bytes.Repeat([]byte("g"), blockSize)
+
+	for _, bufSize := range []int{32 << 10, 64 << 10, 128 << 10, 256 << 10} {
+		for _, streams := range []int{1, 4} {
+			b.Run(fmt.Sprintf("buf=%dKiB/streams=%d", bufSize>>10, streams), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(totalSize * streams))
+				for b.Loop() {
+					var wg sync.WaitGroup
+					wg.Add(streams)
+					errCh := make(chan error, streams)
+					for range streams {
+						go func() {
+							defer wg.Done()
+							c1, s1 := rawTCPLoopbackPair(b)
+							c2, s2 := rawTCPLoopbackPair(b)
+							defer c1.Close()
+							defer s2.Close()
+
+							relayDone := make(chan error, 1)
+							go func() { relayDone <- relayWithBufSize(s1, c2, 10*time.Second, bufSize) }()
+
+							writerDone := make(chan error, 1)
+							go func() {
+								var werr error
+								for rem := totalSize; rem > 0; {
+									n := min(rem, len(payload))
+									wn, err := c1.Write(payload[:n])
+									rem -= wn
+									if err != nil {
+										werr = err
+										break
+									}
+								}
+								_ = c1.CloseWrite()
+								writerDone <- werr
+							}()
+
+							buf := make([]byte, blockSize)
+							var rerr error
+							for recvd := 0; recvd < totalSize; {
+								rn, err := s2.Read(buf)
+								recvd += rn
+								if err != nil {
+									if recvd < totalSize {
+										rerr = err
+									}
+									break
+								}
+							}
+							_ = s2.CloseWrite()
+							werr := <-writerDone
+							relErr := <-relayDone
+							if rerr != nil {
+								errCh <- rerr
+							} else if werr != nil {
+								errCh <- werr
+							} else if relErr != nil {
+								errCh <- relErr
+							}
+						}()
+					}
+					wg.Wait()
+					close(errCh)
+					for err := range errCh {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
 }
 
 func BenchmarkRelayTCP(b *testing.B) {
