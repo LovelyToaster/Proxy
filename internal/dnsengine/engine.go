@@ -20,6 +20,7 @@ import (
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/geosite"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/monotime"
 	"proxy.local/m0/internal/systemdns"
 )
 
@@ -63,6 +64,8 @@ type Engine struct {
 	latencyFailure       latencyCounter
 	packets              sync.WaitGroup
 	upstreamRequests     sync.Map
+	missLog              monotime.Activity
+	refreshLog           monotime.Activity
 }
 
 type queryOutcome uint8
@@ -593,8 +596,11 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 		if !canRefresh || hasDNSCookie(query) {
 			res = fetch()
 		} else {
-			v, _, _ := g.miss.Do(key.string(), func() (any, error) { return fetch(), nil })
+			v, _, shared := g.miss.Do(key.string(), func() (any, error) { return fetch(), nil })
 			res = v.(missResult)
+			if shared && logging.Default.Enabled(context.Background(), slog.LevelDebug) && e.missLog.Touch(monotime.Tick(time.Now()), time.Second) {
+				logging.Debugf("DNS 并发未命中共用上游响应")
+			}
 		}
 		if res.err != nil {
 			e.failed.Add(1)
@@ -669,10 +675,23 @@ func (e *Engine) refreshAsync(g *queryGeneration, policy string, key cacheKey, u
 		}
 
 		response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, req)
-		if err == nil && !fallback && response.Rcode != dns.RcodeServerFailure {
+		switch {
+		case err != nil:
+			e.logRefreshFailure("upstream_error")
+		case response.Rcode == dns.RcodeServerFailure:
+			e.logRefreshFailure("server_failure")
+		case fallback:
+			e.logRefreshFailure("fallback_answer")
+		default:
 			e.putCurrent(g, key, response)
 		}
 	})
+}
+
+func (e *Engine) logRefreshFailure(reason string) {
+	if logging.Default.Enabled(context.Background(), slog.LevelDebug) && e.refreshLog.Touch(monotime.Tick(time.Now()), time.Second) {
+		logging.Debugf("DNS 后台刷新未更新缓存 reason=%s", reason)
+	}
 }
 
 func (e *Engine) countUpstream(name string) {

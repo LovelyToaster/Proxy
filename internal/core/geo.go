@@ -50,37 +50,48 @@ func (s *state) stopping() error {
 	return nil
 }
 
-func (s *state) reload(path string) (uint64, error) {
+func (s *state) reload(path string) (generation uint64, err error) {
 	s.updates.Lock()
 	defer s.updates.Unlock()
+	stage := "stopping"
+	defer func() {
+		if err != nil {
+			logging.Debugf("配置重载失败 generation=%d stage=%s", s.generation, stage)
+		}
+	}()
 	if err := s.stopping(); err != nil {
 		return 0, err
 	}
+	stage = "read_config"
 	source, err := config.ReadSnapshot(path, s.configSnapshot)
 	if err != nil {
 		return 0, err
 	}
 	cfg := source.Config
+	stage = "restart_required"
 	if field := restartField(s.cfg, cfg); field != "" {
 		return 0, field
 	}
+	stage = "prepare_policy"
 	routes, dns, err := s.prepare(cfg, s.geo)
 	if err != nil {
 		return 0, err
 	}
 	if s.applyAutostart != nil {
+		stage = "apply_autostart"
 		if err := s.applyAutostart(cfg.Service.Autostart); err != nil {
 			routes.Close()
 			dns.Close()
 			return 0, err
 		}
 	}
+	stage = "stopping"
 	if err := s.stopping(); err != nil {
 		routes.Close()
 		dns.Close()
 		return 0, err
 	}
-	generation := s.publish(cfg, routes, dns, s.geo)
+	generation = s.publish(cfg, routes, dns, s.geo)
 	s.configSnapshot = source
 	_, _ = logging.SetConfiguredLevel(cfg.Log)
 	logging.Infof("configuration reloaded (generation=%d, log=%s)", generation, cfg.Log)

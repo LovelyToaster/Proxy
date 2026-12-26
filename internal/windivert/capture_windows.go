@@ -82,6 +82,17 @@ type datagram struct {
 
 var udpTokenSequence atomic.Uint64
 
+type flowEvents struct {
+	tcpFull       atomic.Uint64
+	udpFull       atomic.Uint64
+	expiredTokens atomic.Uint64
+}
+
+type flowSweep struct {
+	tcp, udp               int
+	removedTCP, removedUDP int
+}
+
 type Capture struct {
 	lib                *library
 	handle             uintptr
@@ -122,6 +133,7 @@ type Capture struct {
 	sentBatches        atomic.Uint64
 	sentPackets        atomic.Uint64
 	diag               batchDiag
+	flowEvents         flowEvents
 }
 
 func StartCapture(c config.Capture, upstreamSets ...map[string]config.Outbound) (*Capture, error) {
@@ -300,6 +312,7 @@ func (g *Capture) Close() error {
 			}
 		}
 		g.mu.Lock()
+		removedTCP, removedUDP := len(g.tcp), len(g.udp)
 		for _, flow := range g.tcp {
 			g.removeTCPFlowLocked(flow)
 		}
@@ -308,6 +321,7 @@ func (g *Capture) Close() error {
 		g.udp = nil
 		g.tokens = nil
 		g.mu.Unlock()
+		logging.Debugf("WinDivert 关闭回收映射 tcp=%d udp=%d capacity=%d", removedTCP, removedUDP, g.flowLimit)
 		g.io.Lock()
 		errs := []error{g.err, g.lib.closeHandle(g.handle), g.lib.closeHandle(g.replyHandle)}
 		if g.forwardHandle != 0 {
@@ -642,6 +656,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 			return false, false, false
 		}
 		if len(g.tcp) >= g.flowLimit {
+			g.flowEvents.tcpFull.Add(1)
 			return false, false, g.config.Scope == "application" || isHostScope(g.config.Scope)
 		}
 		network := "tcp4"
@@ -805,6 +820,7 @@ func (g *Capture) udpFlowLocked(peer netip.AddrPort) (*udpFlow, error) {
 	}
 	flow := g.tokens[cookie]
 	if flow == nil {
+		g.flowEvents.expiredTokens.Add(1)
 		return nil, errors.New("expired UDP flow token")
 	}
 	return flow, nil
@@ -835,6 +851,7 @@ func (g *Capture) queueUDP(p packet, address [10]uint64, external bool) bool {
 	flow := g.udp[p.source]
 	if flow == nil {
 		if len(g.udp) >= g.flowLimit {
+			g.flowEvents.udpFull.Add(1)
 			g.drops.Add(1)
 			return true
 		}
@@ -956,15 +973,16 @@ func (g *Capture) reap() {
 			return
 		case now := <-ticker.C:
 			g.packetDrops.Add(uint64(g.fragments.Expire(now)))
-			g.reapFlows(now)
+			g.reportFlowSweep(g.reapFlows(now))
 		}
 	}
 }
 
-func (g *Capture) reapFlows(now time.Time) {
+func (g *Capture) reapFlows(now time.Time) flowSweep {
 	tick := monotime.Tick(now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	tcpBefore, udpBefore := len(g.tcp), len(g.udp)
 	for _, flow := range g.tcp {
 		if flow.held {
 			continue
@@ -982,5 +1000,17 @@ func (g *Capture) reapFlows(now time.Time) {
 			delete(g.udp, key)
 			delete(g.tokens, flow.cookie)
 		}
+	}
+	tcp, udp := len(g.tcp), len(g.udp)
+	return flowSweep{tcp: tcp, udp: udp, removedTCP: tcpBefore - tcp, removedUDP: udpBefore - udp}
+}
+
+func (g *Capture) reportFlowSweep(sweep flowSweep) {
+	tcpFull := g.flowEvents.tcpFull.Swap(0)
+	udpFull := g.flowEvents.udpFull.Swap(0)
+	expired := g.flowEvents.expiredTokens.Swap(0)
+	if tcpFull != 0 || udpFull != 0 || expired != 0 || sweep.removedTCP != 0 || sweep.removedUDP != 0 {
+		logging.Debugf("WinDivert 映射统计 tcp=%d udp=%d capacity=%d tcp_table_full=%d udp_table_full=%d expired_udp_token=%d reaped_tcp=%d reaped_udp=%d",
+			sweep.tcp, sweep.udp, g.flowLimit, tcpFull, udpFull, expired, sweep.removedTCP, sweep.removedUDP)
 	}
 }

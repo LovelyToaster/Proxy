@@ -69,6 +69,11 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 	}()
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
+	var waitingSince time.Time
+	if backend == nil {
+		waitingSince = time.Now()
+		logging.Debugf("WinDivert 等待恢复 reason=upstream_unavailable")
+	}
 	for {
 		var backendDone <-chan struct{}
 		if backend != nil {
@@ -92,6 +97,7 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 				return
 			}
 			backend = next
+			logging.Debugf("WinDivert 恢复完成 duration=%s", time.Since(waitingSince).Round(time.Millisecond))
 			g.publish(backend)
 			logging.Infof("本机上游已就绪，透明接管已启用")
 			continue
@@ -101,11 +107,13 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 				g.err = err
 				return
 			}
+			waitingSince = time.Now()
 			g.err = g.retire(backend)
 			backend = nil
 			if g.err != nil {
 				return
 			}
+			logging.Debugf("WinDivert 等待恢复 reason=upstream_unavailable")
 			logging.Infof("等待本机上游，透明接管已暂停：%v", err)
 		}
 	}

@@ -4,13 +4,50 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"proxy.local/m0/internal/logbuffer"
+	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/systemdns"
 )
+
+func TestRecoveryDiagnosticsDNSRefreshFailure(t *testing.T) {
+	previous := logging.Status().Current
+	_, _ = logging.SetTemporaryLevel("debug")
+	defer func() { _, _ = logging.SetTemporaryLevel(previous) }()
+	start := logbuffer.Default.Read(0).Next
+	engine := newTestEngine(&mockUpstream{fn: func(*dns.Msg) (*dns.Msg, error) {
+		return nil, errors.New("private upstream address")
+	}}, staleOptions{enabled: true, staleTTL: time.Hour})
+	defer engine.Close()
+	query := new(dns.Msg).SetQuestion("private-query.invalid.", dns.TypeA)
+	key, _ := makeKey("default", query)
+	if reason := engine.cache.put(key, systemTestAnswer(query, "192.0.2.1"), time.Now().Add(-61*time.Second)); reason != rejectNone {
+		t.Fatalf("seed stale entry: %v", reason)
+	}
+	for range 2 {
+		if answer, outcome := engine.answer(query); answer == nil || outcome != outcomeStale {
+			t.Fatalf("stale answer=%v outcome=%v", answer, outcome)
+		}
+		engine.current().live.Wait()
+	}
+	count := 0
+	for _, event := range logbuffer.Default.Read(start).Entries {
+		if strings.Contains(event.Text, "DNS 后台刷新未更新缓存") {
+			count++
+			if event.Level != "debug" || !strings.Contains(event.Text, "reason=upstream_error") || strings.Contains(event.Text, "private") {
+				t.Fatalf("invalid refresh diagnostic: %s", event.Text)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("two refresh failures emitted %d diagnostics, want 1", count)
+	}
+}
 
 func systemTestAnswer(q *dns.Msg, address string) *dns.Msg {
 	response := new(dns.Msg).SetReply(q)

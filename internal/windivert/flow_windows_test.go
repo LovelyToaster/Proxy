@@ -8,9 +8,12 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
+	"proxy.local/m0/internal/logbuffer"
+	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/monotime"
 )
 
@@ -285,6 +288,36 @@ func TestClockJumpCaptureActivityExpiry(t *testing.T) {
 	g.reapFlows(now.Add(541 * time.Second))
 	if len(g.tcp) != 0 || len(g.reverse) != 0 {
 		t.Fatal("truly idle TCP mapping survived")
+	}
+}
+
+func TestRecoveryDiagnosticsWinDivertFlowSummary(t *testing.T) {
+	previous := logging.Status().Current
+	_, _ = logging.SetTemporaryLevel("debug")
+	defer func() { _, _ = logging.SetTemporaryLevel(previous) }()
+	start := logbuffer.Default.Read(0).Next
+	var g Capture
+	g.config.Scope, g.config.Port = "gateway", 15090
+	source, target := netip.MustParseAddrPort("192.0.2.1:51000"), netip.MustParseAddrPort("198.51.100.1:443")
+	for range 2 {
+		p := tcpTestPacket(t, source, target, tcpFlagSYN, 1)
+		var address [10]uint64
+		if _, rewritten, consumed := g.redirectTCP(p, &address, true); rewritten || !consumed {
+			t.Fatal("full table accepted a new TCP mapping")
+		}
+	}
+	g.queueUDP(packet{source: source, target: target}, [10]uint64{}, true)
+	if _, _, err := g.AcquireUDP(tokenPeer(17)); err == nil {
+		t.Fatal("expired token accepted")
+	}
+	g.reportFlowSweep(g.reapFlows(time.Now()))
+	g.reportFlowSweep(g.reapFlows(time.Now()))
+	entries := logbuffer.Default.Read(start).Entries
+	if len(entries) != 1 || entries[0].Level != "debug" || !strings.Contains(entries[0].Text, "tcp_table_full=2 udp_table_full=1 expired_udp_token=1") {
+		t.Fatalf("expected one aggregate mapping diagnostic, got %v", entries)
+	}
+	if strings.Contains(entries[0].Text, source.String()) || strings.Contains(entries[0].Text, target.String()) {
+		t.Fatalf("diagnostic exposed connection addresses: %s", entries[0].Text)
 	}
 }
 

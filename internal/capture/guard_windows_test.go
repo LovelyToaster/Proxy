@@ -6,11 +6,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"proxy.local/m0/internal/logbuffer"
+	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/windivert"
 )
@@ -93,7 +96,11 @@ func (b *testWindowsBackend) Close() error {
 func (b *testWindowsBackend) Done() <-chan struct{}     { return b.done }
 func (b *testWindowsBackend) UDPDrops() (uint64, error) { return 0, nil }
 
-func TestWindowsGuardWaitsAndRecovers(t *testing.T) {
+func TestRecoveryDiagnosticsWindowsGuardWaitsAndRecovers(t *testing.T) {
+	previous := logging.Status().Current
+	_, _ = logging.SetTemporaryLevel("debug")
+	defer func() { _, _ = logging.SetTemporaryLevel(previous) }()
+	logStart := logbuffer.Default.Read(0).Next
 	var ready atomic.Bool
 	started := make(chan *testWindowsBackend, 2)
 	start := func() (windowsBackend, error) {
@@ -144,6 +151,16 @@ func TestWindowsGuardWaitsAndRecovers(t *testing.T) {
 	second := <-started
 	if second == first {
 		t.Fatal("recovery reused the closed capture")
+	}
+	var waiting, recovered bool
+	for _, event := range logbuffer.Default.Read(logStart).Entries {
+		if event.Level == "debug" {
+			waiting = waiting || strings.Contains(event.Text, "等待恢复 reason=upstream_unavailable")
+			recovered = recovered || strings.Contains(event.Text, "恢复完成 duration=")
+		}
+	}
+	if !waiting || !recovered {
+		t.Fatal("missing wait reason or recovery duration in debug logs")
 	}
 }
 

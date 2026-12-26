@@ -335,6 +335,7 @@ func RunGuard(directory string) (result error) {
 	}
 	defer func() { result = errors.Join(result, withdraw()) }()
 	waiting := false
+	var waitingSince time.Time
 	refreshUpstreams := func() error {
 		next, err := discoverUpstreamGroups(input.Upstreams)
 		if errors.Is(err, errUpstreamUnavailable) {
@@ -343,6 +344,8 @@ func RunGuard(directory string) (result error) {
 			}
 			if !waiting {
 				waiting = true
+				waitingSince = time.Now()
+				logging.Debugf("Linux 接管等待恢复 reason=upstream_unavailable")
 				logging.Infof("等待本机上游，透明接管已暂停：%v", err)
 				fmt.Println(StateWaitingUpstream)
 			}
@@ -367,6 +370,7 @@ func RunGuard(directory string) (result error) {
 				logging.Infof("local upstream bypass: %s", group.Path)
 			}
 			if waiting {
+				logging.Debugf("Linux 接管恢复完成 duration=%s", time.Since(waitingSince).Round(time.Millisecond))
 				logging.Infof("本机上游已就绪，透明接管已启用")
 				waiting = false
 			}

@@ -16,9 +16,29 @@ import (
 	"time"
 
 	"proxy.local/m0/internal/ipc"
+	"proxy.local/m0/internal/logbuffer"
+	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/session"
 	"proxy.local/m0/internal/web"
 )
+
+func TestRecoveryDiagnosticsReloadFailure(t *testing.T) {
+	previous := logging.Status().Current
+	_, _ = logging.SetTemporaryLevel("debug")
+	defer func() { _, _ = logging.SetTemporaryLevel(previous) }()
+	start := logbuffer.Default.Read(0).Next
+	s := &state{generation: 7}
+	if _, err := s.reload(filepath.Join(t.TempDir(), "private-config.yaml")); err == nil {
+		t.Fatal("missing config was reloaded")
+	}
+	entries := logbuffer.Default.Read(start).Entries
+	if len(entries) != 1 || entries[0].Level != "debug" || !strings.Contains(entries[0].Text, "generation=7 stage=read_config") {
+		t.Fatalf("expected debug reload failure details, got %v", entries)
+	}
+	if strings.Contains(entries[0].Text, "private-config.yaml") {
+		t.Fatalf("diagnostic exposed the config path: %s", entries[0].Text)
+	}
+}
 
 func TestGuardCumulativeCaptureDropsInStatus(t *testing.T) {
 	s := &state{udp: session.NewUDP(nil)}
