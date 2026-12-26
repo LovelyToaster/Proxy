@@ -9,13 +9,29 @@ function dashboard(stubOverview = true) {
   const notices = [];
   const elements = new Map([['overview-warning', warning]]);
   const element = id => {
-    if (!elements.has(id)) elements.set(id, {
-      hidden: true,
-      classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
-      setAttribute() {}, removeAttribute() {},
-      querySelector() { return null; },
-      getContext() { return { scale() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {} }; }
-    });
+    if (!elements.has(id)) {
+      const classes = new Set();
+      elements.set(id, {
+        hidden: true,
+        style: {},
+        attrs: {},
+        classList: {
+          toggle(name, force) {
+            if (force === undefined) {
+              if (classes.has(name)) classes.delete(name); else classes.add(name);
+            } else if (force) classes.add(name); else classes.delete(name);
+          },
+          add(name) { classes.add(name); },
+          remove(name) { classes.delete(name); },
+          contains(name) { return classes.has(name); }
+        },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 580, height: 200 }; },
+        querySelector() { return null; },
+        getContext() { return { scale() {}, clearRect() {}, beginPath() {}, arc() {}, stroke() {} }; }
+      });
+    }
     return elements.get(id);
   };
   const ctx = vm.createContext({
@@ -80,16 +96,16 @@ test('重载防重复提交并展示服务返回的重启提示', async () => {
   assert.deepEqual(notices, ['web.listen 请执行 proxy restart']);
 });
 
-test('总览是默认页，异常仅通过同级导航进入', () => {
+test('总览是默认页，异常锚点兼容跳转到统计页', () => {
   const { ctx } = dashboard();
   for (const [hash, view] of [['', 'overview'], ['#invalid', 'overview'], ['#toString', 'overview'],
-    ['#performance', 'performance'], ['#errors', 'errors'], ['#logs', 'logs']]) {
+    ['#stats', 'stats'], ['#errors', 'stats'], ['#performance', 'performance'], ['#logs', 'logs']]) {
     assert.equal(ctx.tabFromHash(hash), view);
   }
   const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
-  assert.match(html, /nav-overview[\s\S]*nav-performance[\s\S]*nav-errors[\s\S]*nav-logs/);
+  assert.match(html, /nav-overview[\s\S]*nav-stats[\s\S]*nav-performance[\s\S]*nav-logs/);
   assert.match(html, /metric-udp-drops/);
-  assert.doesNotMatch(html, /查看异常|udp-budget/);
+  assert.doesNotMatch(html, /nav-errors|查看异常|udp-budget/);
 });
 
 test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () => {
@@ -111,45 +127,85 @@ test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () =
   assert.equal(element('metric-udp-drops').innerText, '总丢包 8');
 });
 
-test('异常页区分零值、未启用和缺失，使用实际队列预算', () => {
+test('统计页区分零值、未启用和缺失，使用实际队列预算并支持悬停气泡', () => {
   const { ctx, element } = dashboard();
-  const udp = { pending_limit: 8388608, pending_bytes: 0, dropped: 0, drops: { budget: 0 }, kernel_dropped: null };
-  ctx.renderErrors({ tcp: { limit_rejected: 0 }, udp, dns_enabled: false });
-  const view = element('errors-data');
-  assert.match(view.innerHTML, /发送队列 0 \/ 8192 KiB<\/p><progress[^>]+><\/progress><dl><div><dt>队列超预算丢包<\/dt><dd>0 个包<\/dd>/);
-  assert.match(view.innerHTML, /内核丢包<\/dt><dd>不可用/);
-  assert.match(view.innerHTML, /查询失败<\/dt><dd>未启用/);
-  ctx.renderErrors({ udp: { ...udp, pending_limit: 3072, pending_bytes: 1024 }, dns_enabled: true, dns_failures: 0 });
-  assert.match(view.innerHTML, /发送队列 1 \/ 3 KiB/);
-  assert.match(view.innerHTML, /查询失败<\/dt><dd>0 次查询/);
+  const baseReport = {
+    range: '24h',
+    step_seconds: 3600,
+    started_at: '2026-12-24T09:15:00Z',
+    sampled_at: '2026-12-26T17:00:00Z',
+    last_saved_at: '2026-12-26T17:00:00Z',
+    retention_days: 7,
+    persist_enabled: true,
+    summary: {
+      tcp: { connections: 10, peak_active: 3, max_connections: 1024, errors_total: 0, errors: { limit_rejected: 0, routing_failed: 0, prepare_failed: 0, dial_failed: 0, relay_failed: 0 } },
+      udp: { sessions: 4, peak_active: 2, max_sessions: 1024, dropped: 0, drops: { budget: 0, queue_full: 0, session_limit: 0, invalid_input: 0, no_route: 0, session_exit: 0 }, failures_total: 0, failures: { open: 0, reply_setup: 0, send: 0, receive: 0, reply_write: 0 }, pending_limit: 8388608, pending_bytes: 0, kernel_dropped: null, capture_dropped: 0 },
+      dns: { enabled: false },
+      ipv4: 8,
+      ipv6: 6,
+      ipv6_attempts: 4,
+      ipv6_fallbacks: 1,
+      outbounds: [{ name: 'direct', type: 'direct', tcp: 10, udp: 4, failures: 0, success_rate: 100 }]
+    },
+    points: [
+      { timestamp: '2026-12-26T16:00:00Z', tcp: 4, udp: 2, tcp_peak: 2, udp_peak: 1, dns_queries: 0, dns_hit_rate: 0, tcp_errors: 0, udp_dropped: 0, udp_failures: 0, dns_failures: 0 },
+      { timestamp: '2026-12-26T17:00:00Z', tcp: 6, udp: 2, tcp_peak: 3, udp_peak: 2, dns_queries: 0, dns_hit_rate: 0, tcp_errors: 1, udp_dropped: 2, udp_failures: 0, dns_failures: 0 }
+    ]
+  };
+  ctx.renderStats(baseReport, true);
+  const view = element('stats-data');
+  assert.match(view.innerHTML, /当前队列 0 \/ 8,192 KiB/);
+  assert.match(view.innerHTML, /内核丢包<\/dt><dd[^>]*>不可用/);
+  assert.match(view.innerHTML, /查询失败<\/dt><dd[^>]*>未启用/);
+  assert.match(view.innerHTML, /直连 IPv6 回退 IPv4/);
+  assert.doesNotMatch(view.innerHTML, /Happy Eyeballs|落盘|分钟桶|少量零星异常|队列实时|（按包计数）|（按次计数）|（独立计数）/);
+
+  ctx.showStatsActivityTip({ clientX: 120, clientY: 60 }, 1);
+  assert.equal(element('stats-act-tip').classList.contains('visible'), true);
+  assert.match(element('stats-act-tip').innerHTML, /TCP 连接：<b>6 次<\/b>/);
+  ctx.hideStatsActivityTip();
+  assert.equal(element('stats-act-tip').classList.contains('visible'), false);
+
+  ctx.showStatsErrorTip({ clientX: 120, clientY: 60 }, 1, 3600);
+  assert.match(element('stats-err-tip').innerHTML, /UDP 丢包：<b>2 个包<\/b>/);
+
+  // 开启 DNS 与非默认队列预算
+  const enabledReport = structuredClone(baseReport);
+  enabledReport.summary.udp.pending_limit = 3072;
+  enabledReport.summary.udp.pending_bytes = 1024;
+  enabledReport.summary.dns = { enabled: true, queries: 20, cache_hits: 16, fresh_hits: 15, stale_hits: 1, upstream_queries: 4, failures: 0, fallbacks: 0, hit_rate: 80, latency: { overall_ms: 1.5, fresh_ms: 0.1, stale_ms: 0.2, upstream_ms: 8.0, failure_ms: 0 }, upstreams: [] };
+  ctx.renderStats(enabledReport, true);
+  assert.match(view.innerHTML, /当前队列 1 \/ 3 KiB/);
+  assert.match(view.innerHTML, /查询失败<\/dt><dd[^>]*>0 次查询/);
 });
 
-test('切页和手动刷新忽略迟到响应，首次失败与过期分别提示', async () => {
+test('切页、时段切换和手动刷新忽略迟到响应，首次失败与过期分别提示', async () => {
   const { ctx, element } = dashboard();
   const requests = [];
   ctx.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
   const older = ctx.fetchDiagnostic('performance');
   ctx.cancelPageRequests();
-  const errors = ctx.fetchDiagnostic('errors', true);
+  const statsReq = ctx.fetchDiagnostic('stats', true);
   assert.equal(requests[0].signal.aborted, true);
+  assert.match(requests[1].url, /\/api\/stats\?range=24h/);
   requests[0].resolve({ ok: true, json: async () => ({ cpu_percent: 12 }) });
   requests[1].resolve({ ok: false });
-  await Promise.all([older, errors]);
+  await Promise.all([older, statsReq]);
   assert.notEqual(element('performance-warning').hidden, false);
-  assert.match(element('errors-warning').textContent, /暂时无法加载/);
-  ctx.fetch = async () => ({ ok: true, json: async () => ({ sampled_at: '2026-01-01T00:00:00Z' }) });
-  await ctx.fetchDiagnostic('errors', true);
-  const view = element('errors-data').innerHTML;
-  assert.equal(element('errors-warning').hidden, true);
+  assert.match(element('stats-warning').textContent, /暂时无法加载/);
+  ctx.fetch = async () => ({ ok: true, json: async () => ({ range: '24h', sampled_at: '2026-01-01T00:00:00Z', summary: {}, points: [] }) });
+  await ctx.fetchDiagnostic('stats', true);
+  const view = element('stats-data').innerHTML;
+  assert.equal(element('stats-warning').hidden, true);
   ctx.fetch = async () => ({ ok: false });
-  await ctx.fetchDiagnostic('errors', true);
-  assert.match(element('errors-warning').textContent, /数据已过期/);
-  assert.equal(element('errors-data').innerHTML, view);
+  await ctx.fetchDiagnostic('stats', true);
+  assert.match(element('stats-warning').textContent, /数据已过期/);
+  assert.equal(element('stats-data').innerHTML, view);
 });
 
-test('性能趋势有界，重复时间去重，断档不连线，重启清空', () => {
+test('性能趋势有界，重复时间去重，断档不连线，重启清空并支持悬停气泡', () => {
   const { ctx, element } = dashboard();
-  ctx.sample = { started_at: 'first', uptime_seconds: 10, cpu_percent: 0, rss_bytes: 1024, heap_bytes: 0, goroutines: 7 };
+  ctx.sample = { started_at: 'first', uptime_seconds: 10, cpu_percent: 0, rss_bytes: 1048576, heap_bytes: 524288, goroutines: 7 };
   vm.runInContext('for (let i = 0; i < 160; i++) recordPerformance({ ...sample, sampled_at: new Date(i * 2000).toISOString() })', ctx);
   assert.equal(vm.runInContext('performanceSamples.length', ctx), 150);
   vm.runInContext('currentTab = "performance"; cancelPageRequests();', ctx);
@@ -164,7 +220,7 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空',
   assert.match(element('performance-data').innerHTML, /不可用/);
   assert.doesNotMatch(element('performance-data').innerHTML, /<polyline/);
 
-  // 服务端持续采样返回历史数组时，首次打开直接渲染折线
+  // 服务端持续采样返回历史数组时，首次打开直接渲染折线并支持悬停展示 CPU 与常驻内存/Go 堆
   vm.runInContext(`
     renderPerformance({
       started_at: 'third',
@@ -176,12 +232,22 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空',
       heap_bytes: 1048576,
       goroutines: 12,
       samples: [
-        { sampled_at: new Date(2000).toISOString(), cpu_percent: 5.0, rss_bytes: 1048576 },
-        { sampled_at: new Date(4000).toISOString(), cpu_percent: 10.0, rss_bytes: 1572864 },
-        { sampled_at: new Date(6000).toISOString(), cpu_percent: 12.5, rss_bytes: 2097152 }
+        { sampled_at: new Date(2000).toISOString(), cpu_percent: 5.0, rss_bytes: 1048576, heap_bytes: 524288 },
+        { sampled_at: new Date(4000).toISOString(), cpu_percent: 10.0, rss_bytes: 1572864, heap_bytes: 786432 },
+        { sampled_at: new Date(6000).toISOString(), cpu_percent: 12.5, rss_bytes: 2097152, heap_bytes: 1048576 }
       ]
     });
   `, ctx);
   assert.equal(vm.runInContext('performanceSamples.length', ctx), 3);
   assert.match(element('performance-data').innerHTML, /<polyline /);
+
+  ctx.showPerfTooltip({ clientX: 150, clientY: 50 }, 'cpu', 2);
+  assert.equal(element('perf-tip-cpu').classList.contains('visible'), true);
+  assert.match(element('perf-tip-cpu').innerHTML, /12\.5%/);
+  ctx.hidePerfTooltip('cpu');
+  assert.equal(element('perf-tip-cpu').classList.contains('visible'), false);
+
+  ctx.showPerfTooltip({ clientX: 150, clientY: 50 }, 'rss', 2);
+  assert.match(element('perf-tip-rss').innerHTML, /常驻内存：<b>2\.0 MiB<\/b>/);
+  assert.match(element('perf-tip-rss').innerHTML, /Go 堆使用：<b>1\.0 MiB<\/b>/);
 });

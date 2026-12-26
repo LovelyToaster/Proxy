@@ -70,11 +70,12 @@ function toggleSidebar(forceState) {
 }
 
 // 标签页切换
-const pageTitles = { overview: '系统总览', performance: '性能', errors: '异常', logs: '实时日志' };
+const pageTitles = { overview: '系统总览', stats: '统计', performance: '性能', logs: '实时日志' };
 let currentTab = 'overview';
 
 function tabFromHash(hash) {
   const tab = hash.slice(1);
+  if (tab === 'errors') return 'stats';
   return Object.hasOwn(pageTitles, tab) ? tab : 'overview';
 }
 
@@ -281,7 +282,7 @@ function renderOverview(data, forceRender = false) {
       if (outboundFooter) {
         outboundFooter.innerHTML = `
           <span>出站出口总数：${keys.length}</span>
-          <span>累计总连接：${total.toLocaleString()}</span>
+          <span>近 24 小时累计：${total.toLocaleString()}</span>
         `;
       }
     }
@@ -330,7 +331,7 @@ function renderOverview(data, forceRender = false) {
       if (dnsUpstreamFooter) {
         dnsUpstreamFooter.innerHTML = `
           <span>上游服务器数：${keys.length}</span>
-          <span>累计总解析请求：${total.toLocaleString()}</span>
+          <span>近 24 小时解析：${total.toLocaleString()}</span>
         `;
       }
     }
@@ -494,9 +495,15 @@ function drawPieSlices(canvas, items, total) {
 
 let diagnosticController = null;
 const diagnosticSnapshots = {};
+let statsRange = '24h';
+let statsMetric = 'conn';
+let lastStatsPayload = '';
+let statsPointsCache = [];
+let statsActivityGeo = null;
 let performanceSamples = [];
 let performanceStartedAt;
 let performanceGap = true;
+const perfChartGeo = {};
 
 async function fetchDiagnostic(tab, force) {
   if (diagnosticController && !force) return;
@@ -505,33 +512,80 @@ async function fetchDiagnostic(tab, force) {
   diagnosticController = controller;
   const timeout = setTimeout(() => controller.abort(), 5000);
   const warning = document.getElementById(tab + '-warning');
+  const url = tab === 'stats'
+    ? '/api/stats?range=' + encodeURIComponent(statsRange)
+    : '/api/' + tab;
   try {
-    const response = await fetch('/api/' + tab, { signal: controller.signal, cache: 'no-store' });
+    const response = await fetch(url, { signal: controller.signal, cache: 'no-store' });
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
     if (controller !== diagnosticController) return;
     if (tab === 'performance') renderPerformance(data);
-    else renderErrors(data);
+    else if (tab === 'stats') renderStats(data, force);
     diagnosticSnapshots[tab] = data;
-    warning.hidden = true;
+    if (warning) warning.hidden = true;
   } catch (error) {
     if (controller !== diagnosticController) return;
     if (tab === 'performance') performanceGap = true;
     const previous = diagnosticSnapshots[tab];
-    warning.textContent = previous
-      ? '数据已过期，上次更新于 ' + localTime(previous.sampled_at) + '，正在重试。'
-      : '暂时无法加载数据，正在重试。';
-    warning.hidden = false;
-    if (!previous) document.getElementById(tab + '-data').textContent = '';
+    if (warning) {
+      warning.textContent = previous
+        ? '数据已过期，上次更新于 ' + localTime(previous.sampled_at) + '，正在重试。'
+        : '暂时无法加载数据，正在重试。';
+      warning.hidden = false;
+    }
+    const container = document.getElementById(tab + '-data');
+    if (!previous && container) container.textContent = '';
   } finally {
     clearTimeout(timeout);
     if (controller === diagnosticController) diagnosticController = null;
   }
 }
 
+function setStatsRange(range) {
+  if (statsRange === range) return;
+  statsRange = range;
+  lastStatsPayload = '';
+  fetchDiagnostic('stats', true);
+}
+
+function setStatsMetric(metric) {
+  if (statsMetric === metric) return;
+  statsMetric = metric;
+  const cached = diagnosticSnapshots.stats;
+  if (cached) renderStats(cached, true);
+}
+
 function localTime(value) {
   const time = new Date(value);
   return Number.isFinite(time.getTime()) ? time.toLocaleString() : '不可用';
+}
+
+function shortDateTime(value) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return '不可用';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function shortClock(value) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return '--:--';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mi}`;
+}
+
+function fullClock(value) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return '--:--:--';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mi}:${ss}`;
 }
 
 function diagnosticValue(value, unit = '') {
@@ -542,19 +596,24 @@ function formatBytes(bytes) {
   return Number.isFinite(bytes) ? (bytes / 1048576).toFixed(1) + ' MiB' : '不可用';
 }
 
-function diagnosticCard(label, value) {
+function diagnosticCard(label, value, sub = '') {
   return '<div class="metric-card"><div class="metric-label">' + label +
-    '</div><div class="metric-value">' + value + '</div></div>';
+    '</div><div class="metric-value">' + value + '</div>' +
+    (sub ? '<div class="metric-sub">' + sub + '</div>' : '') + '</div>';
 }
 
-function diagnosticRow(label, value, unit) {
-  return '<div><dt>' + label + '</dt><dd>' + diagnosticValue(value, unit) + '</dd></div>';
+function diagnosticRow(label, value, unit, highlight = false) {
+  const valid = Number.isFinite(value);
+  const cls = !valid ? ' class="val-muted"' : (highlight && value > 0 ? ' class="val-warn"' : '');
+  return '<div><dt>' + label + '</dt><dd' + cls + '>' + diagnosticValue(value, unit) + '</dd></div>';
 }
 
 function formatUptime(seconds) {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds / 60) % 60;
-  return (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + seconds % 60 + ' 秒';
+  const safe = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  const days = Math.floor(safe / 86400);
+  const hours = Math.floor((safe % 86400) / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  return (days ? days + ' 天 ' : '') + (hours ? hours + ' 小时 ' : '') + (minutes ? minutes + ' 分 ' : '') + safe % 60 + ' 秒';
 }
 
 function recordPerformance(data) {
@@ -574,6 +633,7 @@ function recordPerformance(data) {
         time,
         cpu: item.cpu_percent,
         rss: Number.isFinite(item.rss_bytes) ? item.rss_bytes / 1048576 : null,
+        heap: Number.isFinite(item.heap_bytes) ? item.heap_bytes / 1048576 : null,
         gap: !prev || time - prev.time > 4000
       });
     }
@@ -592,19 +652,30 @@ function recordPerformance(data) {
     time,
     cpu: data.cpu_percent,
     rss: Number.isFinite(data.rss_bytes) ? data.rss_bytes / 1048576 : null,
+    heap: Number.isFinite(data.heap_bytes) ? data.heap_bytes / 1048576 : null,
     gap: performanceGap || (last && time - last.time > 4000)
   });
   performanceGap = false;
   performanceSamples = performanceSamples.filter(sample => sample.time >= time - 300000).slice(-150);
 }
 
-function trendChart(title, field, minimumScale, unit) {
+function trendChart(title, kind, field, minimumScale, unit, color) {
   const samples = performanceSamples;
-  if (!samples.some(sample => Number.isFinite(sample[field]))) {
-    return '<section class="diagnostic-panel"><h2>' + title + '</h2><p class="metric-sub">暂无可用样本</p></section>';
+  const validValues = samples.filter(sample => Number.isFinite(sample[field])).map(sample => sample[field]);
+  if (validValues.length === 0) {
+    return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>' + title + '</h2></div></div><p class="metric-sub">暂无可用样本</p></section>';
   }
+  const W = 600, H = 160, padT = 6, padB = 6;
+  const plotH = H - padT - padB;
   const end = samples.at(-1).time;
-  const scale = Math.ceil(Math.max(minimumScale, ...samples.map(sample => sample[field] ?? 0)));
+  const rawMax = Math.max(minimumScale, ...validValues.map(v => v * 1.12));
+  const scale = Math.ceil(rawMax);
+  const xOf = t => Math.max(0, Math.min(W, ((t - end + 300000) / 300000) * W));
+  const yOf = v => padT + plotH - (v / scale) * plotH;
+
+  const avg = (validValues.reduce((a, b) => a + b, 0) / validValues.length).toFixed(1);
+  const peak = Math.max(...validValues).toFixed(1);
+
   const segments = [];
   let points = [];
   for (const sample of samples) {
@@ -614,21 +685,111 @@ function trendChart(title, field, minimumScale, unit) {
       points = [];
     }
     if (valid) {
-      const x = (sample.time - end + 300000) / 300000 * 600;
-      const y = 155 - sample[field] / scale * 150;
-      points.push([x.toFixed(2), y.toFixed(2)]);
+      points.push([xOf(sample.time).toFixed(1), yOf(sample[field]).toFixed(1)]);
     }
   }
   if (points.length) segments.push(points);
-  const lines = segments.map(segment => segment.length > 1
-    ? '<polyline points="' + segment.map(point => point.join(',')).join(' ') + '"/>'
-    : '<circle cx="' + segment[0][0] + '" cy="' + segment[0][1] + '" r="3"/>').join('');
-  return '<section class="diagnostic-panel"><h2>' + title + '</h2>' +
-    '<div class="diagnostic-chart"><div class="chart-scale"><span>' + scale + unit +
-    '</span><span>0' + unit + '</span></div><div class="chart-plot">' +
-    '<svg viewBox="0 0 604 160" preserveAspectRatio="none" role="img" aria-label="' + title + '">' +
-    '<path d="M0 5H604 M0 80H604 M0 155H604"/>' + lines +
-    '</svg><div class="chart-times"><span>5 分钟前</span><span>最近采样</span></div></div></div></section>';
+
+  const gridLines = [0, 0.5, 1].map(r => {
+    const y = (padT + plotH * (1 - r)).toFixed(1);
+    return '<line class="chart-grid-line" x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '"/>';
+  }).join('');
+
+  const yLabels = [1, 0.5, 0].map(r => '<span>' + Math.round(scale * r) + unit + '</span>').join('');
+
+  const lines = segments.map(segment => {
+    if (segment.length > 1) {
+      const pts = segment.map(point => point.join(',')).join(' ');
+      const firstX = segment[0][0];
+      const lastX = segment[segment.length - 1][0];
+      const baseY = (padT + plotH).toFixed(1);
+      return '<polygon points="' + firstX + ',' + baseY + ' ' + pts + ' ' + lastX + ',' + baseY + '" fill="' + color + '" fill-opacity="0.12"/>' +
+        '<polyline class="chart-line-stroke" points="' + pts + '" stroke="' + color + '"/>';
+    }
+    return '<circle cx="' + segment[0][0] + '" cy="' + segment[0][1] + '" r="3" fill="' + color + '"/>';
+  }).join('');
+
+  const hitRects = samples.map((sample, idx) => {
+    if (!Number.isFinite(sample[field])) return '';
+    const cx = xOf(sample.time);
+    const prevX = idx > 0 ? xOf(samples[idx - 1].time) : cx - 4;
+    const nextX = idx + 1 < samples.length ? xOf(samples[idx + 1].time) : cx + 4;
+    const left = Math.max(0, (prevX + cx) / 2);
+    const right = Math.min(W, (cx + nextX) / 2);
+    const width = Math.max(3, right - left);
+    return '<rect class="chart-hit" x="' + left.toFixed(1) + '" y="' + padT + '" width="' + width.toFixed(1) + '" height="' + plotH +
+      '" fill="transparent" onmouseenter="showPerfTooltip(event,\'' + kind + '\',' + idx + ')" onmousemove="moveChartTooltip(event,\'perf-tip-' + kind + '\',\'perf-wrap-' + kind + '\')" onmouseleave="hidePerfTooltip(\'' + kind + '\')"/>';
+  }).join('');
+
+  perfChartGeo[kind] = { end, scale, field, W, H, padT, plotH };
+
+  return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>' + title + '</h2>' +
+    '<div class="stats-panel-sub">最近 5 分钟走势，悬停查看采样明细</div></div>' +
+    '<span class="stats-panel-sub">平均 ' + avg + unit + ' · 峰值 ' + peak + unit + '</span></div>' +
+    '<div class="chart-wrap" id="perf-wrap-' + kind + '">' +
+    '<div id="perf-tip-' + kind + '" class="chart-tooltip"></div>' +
+    '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="' + title + '">' +
+    gridLines + lines + hitRects +
+    '</svg>' +
+    '<div id="perf-guide-' + kind + '" class="chart-guide-v" style="display:none"></div>' +
+    '<div id="perf-dot-' + kind + '" class="chart-dot" style="display:none;background:' + color + '"></div>' +
+    '</div></div>' +
+    '<div class="chart-x-axis"><span>5 分钟前</span><span>最近采样</span></div>' +
+    '</div></section>';
+}
+
+function showPerfTooltip(event, kind, idx) {
+  const sample = performanceSamples[idx];
+  const geo = perfChartGeo[kind];
+  if (!sample || !geo || !Number.isFinite(sample[geo.field])) return;
+  const xPct = Math.max(0, Math.min(100, ((sample.time - geo.end + 300000) / 300000) * 100));
+  const yPct = ((geo.padT + geo.plotH - (sample[geo.field] / geo.scale) * geo.plotH) / geo.H) * 100;
+  const guide = document.getElementById('perf-guide-' + kind);
+  const dot = document.getElementById('perf-dot-' + kind);
+  if (guide) { guide.style.left = xPct.toFixed(3) + '%'; guide.style.display = ''; }
+  if (dot) { dot.style.left = xPct.toFixed(3) + '%'; dot.style.top = yPct.toFixed(3) + '%'; dot.style.display = ''; }
+  const tip = document.getElementById('perf-tip-' + kind);
+  if (!tip) return;
+  const timeText = fullClock(sample.time);
+  if (kind === 'cpu') {
+    tip.innerHTML = '<div class="chart-tooltip-time">' + timeText + '</div><div>CPU 占用率：<b>' + sample.cpu.toFixed(1) + '%</b></div>';
+  } else {
+    const heapLine = Number.isFinite(sample.heap)
+      ? '<div>Go 堆使用：<b>' + sample.heap.toFixed(1) + ' MiB</b></div>'
+      : '';
+    tip.innerHTML = '<div class="chart-tooltip-time">' + timeText + '</div><div>常驻内存：<b>' + sample.rss.toFixed(1) + ' MiB</b></div>' + heapLine;
+  }
+  tip.classList.add('visible');
+  moveChartTooltip(event, 'perf-tip-' + kind, 'perf-wrap-' + kind);
+}
+
+function hidePerfTooltip(kind) {
+  const tip = document.getElementById('perf-tip-' + kind);
+  if (tip) tip.classList.remove('visible');
+  const guide = document.getElementById('perf-guide-' + kind);
+  const dot = document.getElementById('perf-dot-' + kind);
+  if (guide) guide.style.display = 'none';
+  if (dot) dot.style.display = 'none';
+}
+
+function moveChartTooltip(event, tipId, wrapId) {
+  const tip = document.getElementById(tipId);
+  const wrap = document.getElementById(wrapId);
+  if (!tip || !wrap || !wrap.getBoundingClientRect) return;
+  const rect = wrap.getBoundingClientRect();
+  const tipW = tip.offsetWidth || 176;
+  const tipH = tip.offsetHeight || 88;
+  let left = event.clientX - rect.left + 12;
+  if (left + tipW > rect.width - 4) {
+    left = Math.max(4, event.clientX - rect.left - tipW - 12);
+  }
+  let top = event.clientY - rect.top - tipH - 10;
+  if (top < 4) {
+    top = Math.min(Math.max(4, rect.height - tipH - 4), event.clientY - rect.top + 12);
+  }
+  tip.style.left = left + 'px';
+  tip.style.top = top + 'px';
 }
 
 function renderPerformance(data) {
@@ -640,53 +801,489 @@ function renderPerformance(data) {
     diagnosticCard('Go 堆使用量', formatBytes(data.heap_bytes)) +
     diagnosticCard('协程数', diagnosticValue(data.goroutines)) + '</div>' +
     '<p class="diagnostic-meta">运行时长 ' + formatUptime(data.uptime_seconds) + ' · 最近采样 ' + localTime(data.sampled_at) + '</p>' +
-    '<div class="dashboard-grid">' + trendChart('CPU 占用率', 'cpu', 100, '%') +
-    trendChart('常驻内存', 'rss', 1, ' MiB') + '</div>';
+    '<div class="dashboard-grid">' +
+    trendChart('CPU 占用率', 'cpu', 'cpu', 100, '%', 'var(--chart-tcp)') +
+    trendChart('常驻内存', 'rss', 'rss', 1, ' MiB', 'var(--chart-dns)') + '</div>';
 }
 
-function renderErrors(data) {
-  const tcp = data.tcp || {};
-  const udp = data.udp || {};
-  const drops = udp.drops || {};
-  const failures = udp.failures || {};
+function statsStepText(stepSeconds, rangeKey) {
+  if (rangeKey === 'session') return '自启动以来按时段统计';
+  if (stepSeconds <= 300) return '每 5 分钟统计';
+  if (stepSeconds <= 3600) return '按小时统计';
+  return '按 6 小时统计';
+}
+
+function formatPointLabel(isoStr, stepSeconds) {
+  const d = new Date(isoStr);
+  if (!Number.isFinite(d.getTime())) return '';
+  if (stepSeconds <= 300) return shortClock(d);
+  return shortDateTime(d);
+}
+
+function formatOutboundType(type) {
+  switch ((type || '').toLowerCase()) {
+    case 'direct': return '直连';
+    case 'socks5': return 'SOCKS5';
+    case 'http': return 'HTTP';
+    default: return type || '';
+  }
+}
+
+function renderStats(data, forceRender = false) {
+  if (!data) return;
+  const sig = statsMetric + ':' + JSON.stringify(data);
+  if (!forceRender && sig === lastStatsPayload) return;
+  lastStatsPayload = sig;
+
+  const summary = data.summary || {};
+  const tcp = summary.tcp || {};
+  const tcpErr = tcp.errors || {};
+  const udp = summary.udp || {};
+  const udpDrops = udp.drops || {};
+  const udpFails = udp.failures || {};
+  const dns = summary.dns || {};
+  const dnsLat = dns.latency || {};
+  const points = Array.isArray(data.points) ? data.points : [];
+  statsPointsCache = points;
+
+  const rangeKey = data.range || statsRange;
+  const retention = data.retention_days || 7;
+  const metaText = rangeKey === 'session'
+    ? '本次启动于 ' + shortDateTime(data.started_at) + ' · 汇总自启动持续累计' +
+      (data.trend_capped ? '，趋势图最多显示近 ' + retention + ' 天' : '')
+    : '启动于 ' + shortDateTime(data.started_at) + ' · 历史数据保留近 ' + retention + ' 天' +
+      (data.last_saved_at ? '，最近保存于 ' + shortClock(data.last_saved_at) : '');
+
+  const rangeButtons = [
+    ['1h', '近 1 小时'],
+    ['24h', '近 24 小时'],
+    ['7d', '近 7 天'],
+    ['session', '本次运行']
+  ].map(([k, label]) => '<button class="seg-btn' + (rangeKey === k ? ' active' : '') +
+    '" onclick="setStatsRange(\'' + k + '\')">' + label + '</button>').join('');
+
+  const tcpConn = tcp.connections || 0;
+  const tcpErrTotal = tcp.errors_total || 0;
+  const tcpErrRate = tcpConn > 0 ? ((tcpErrTotal / tcpConn) * 100).toFixed(2) : '0.00';
+
+  const udpSess = udp.sessions || 0;
+  const udpDropTotal = udp.dropped || 0;
+  const udpFailTotal = udp.failures_total || 0;
+
+  const dnsQueries = dns.queries || 0;
+  const dnsHitRate = Number.isFinite(dns.hit_rate) ? dns.hit_rate.toFixed(1) + '%' : '0.0%';
+  const dnsOverallLat = formatLatencyMs(dnsLat.overall_ms, dnsQueries);
+
+  const ipv4Count = summary.ipv4 || 0;
+  const ipv6Count = summary.ipv6 || 0;
+  const ipTotal = ipv4Count + ipv6Count;
+  const ipv6Pct = ipTotal > 0 ? ((ipv6Count / ipTotal) * 100).toFixed(1) : '0.0';
+  const ipv4Pct = ipTotal > 0 ? (100 - Number(ipv6Pct)).toFixed(1) : '0.0';
+  const v6Att = summary.ipv6_attempts || 0;
+  const v6Fb = summary.ipv6_fallbacks || 0;
+  const v6FbPct = v6Att > 0 ? ((v6Fb / v6Att) * 100).toFixed(1) : '0.0';
+
+  const kpiHtml = '<div class="overview-grid">' +
+    diagnosticCard('TCP 连接', tcpConn.toLocaleString() + ' 次',
+      '峰值并发 ' + (tcp.peak_active || 0) + ' · 异常 ' + tcpErrTotal.toLocaleString() + ' 次 (' + tcpErrRate + '%)') +
+    diagnosticCard('UDP 会话', udpSess.toLocaleString() + ' 个',
+      '峰值并发 ' + (udp.peak_active || 0) + ' · 丢包 ' + udpDropTotal.toLocaleString() + ' / 失败 ' + udpFailTotal.toLocaleString()) +
+    diagnosticCard('DNS 命中率', dns.enabled === false ? '未启用' : dnsHitRate,
+      dns.enabled === false ? 'DNS 服务未启用' : dnsQueries.toLocaleString() + ' 次查询 · 平均 ' + dnsOverallLat + ' · 失败 ' + (dns.failures || 0).toLocaleString()) +
+    '</div>';
+
+  const chartsHtml = '<div class="dashboard-grid">' +
+    buildStatsActivityChart(points, data.step_seconds || 3600, rangeKey) +
+    buildStatsErrorChart(points, data.step_seconds || 3600, rangeKey) +
+    '</div>';
+
+  // 出站分流与建连质量
+  const outbounds = Array.isArray(summary.outbounds) ? summary.outbounds : [];
+  const totalConnSess = Math.max(1, tcpConn + udpSess);
+  const outboundRows = outbounds.length === 0
+    ? '<tr><td colspan="5" class="val-muted" style="text-align:center;padding:16px 0">暂无出站记录</td></tr>'
+    : outbounds.map(o => {
+      const share = Math.round((((o.tcp || 0) + (o.udp || 0)) / totalConnSess) * 100);
+      const rate = Number.isFinite(o.success_rate) ? o.success_rate : 100;
+      const failCls = (o.failures || 0) > 0 ? ' val-warn' : ' val-muted';
+      const rateCls = rate < 98.5 ? ' val-warn' : '';
+      const typeText = formatOutboundType(o.type);
+      return '<tr><td><div><strong>' + escapeHtml(o.name) + '</strong>' +
+        (typeText ? '<span class="stats-table-type">' + escapeHtml(typeText) + '</span>' : '') +
+        '</div><div class="mini-bar-track"><div class="mini-bar-fill" style="width:' + share + '%"></div></div></td>' +
+        '<td class="num">' + (o.tcp || 0).toLocaleString() + '</td>' +
+        '<td class="num">' + (o.udp || 0).toLocaleString() + '</td>' +
+        '<td class="num' + failCls + '">' + (o.failures || 0).toLocaleString() + '</td>' +
+        '<td class="num' + rateCls + '">' + rate.toFixed(2) + '%</td></tr>';
+    }).join('');
+
+  const tcpPct = (tcpConn + udpSess) > 0 ? ((tcpConn / (tcpConn + udpSess)) * 100).toFixed(1) : '0.0';
+  const udpPct = (tcpConn + udpSess) > 0 ? (100 - Number(tcpPct)).toFixed(1) : '0.0';
+
+  const outboundPanel = '<section class="diagnostic-panel">' +
+    '<div class="stats-panel-head"><h2>出站分流与质量</h2><span class="stats-panel-sub">当前时段汇总</span></div>' +
+    '<div class="stats-table-wrap"><table class="stats-table"><thead><tr>' +
+    '<th>出站</th><th class="num">TCP 连接</th><th class="num">UDP 会话</th><th class="num">失败</th><th class="num">成功率</th>' +
+    '</tr></thead><tbody>' + outboundRows + '</tbody></table></div>' +
+    '<div class="stats-divider-section"><div class="ratio-grid">' +
+    '<div><div class="ratio-head"><span>协议分布</span><span>TCP ' + tcpPct + '% / UDP ' + udpPct + '%</span></div>' +
+    '<div class="ratio-track"><div style="width:' + tcpPct + '%;background:var(--chart-tcp)"></div><div style="width:' + udpPct + '%;background:var(--chart-udp)"></div></div></div>' +
+    '<div><div class="ratio-head"><span>IP 版本分布</span><span>IPv4 ' + ipv4Pct + '% / IPv6 ' + ipv6Pct + '%</span></div>' +
+    '<div class="ratio-track"><div style="width:' + ipv4Pct + '%;background:var(--chart-tcp)"></div><div style="width:' + ipv6Pct + '%;background:var(--chart-udp)"></div></div></div>' +
+    '</div><div class="v6-fallback-row"><span>直连 IPv6 回退 IPv4</span>' +
+    '<span class="' + (Number(v6FbPct) > 3 ? 'val-warn' : '') + '">' + v6Fb.toLocaleString() + ' / ' + v6Att.toLocaleString() + ' 次 (' + v6FbPct + '%)</span>' +
+    '</div></div></section>';
+
+  // DNS 解析与上游表现
+  const dnsPanel = buildStatsDNSPanel(dns);
+
+  // 异常明细与实时队列
   const hasQueue = Number.isFinite(udp.pending_bytes) && Number.isFinite(udp.pending_limit) && udp.pending_limit > 0;
-  const queue = hasQueue
-    ? Math.ceil(udp.pending_bytes / 1024) + ' / ' + udp.pending_limit / 1024 + ' KiB'
-    : '不可用';
-  const progress = hasQueue ? '<progress aria-label="发送队列占用" max="' + udp.pending_limit +
-    '" value="' + udp.pending_bytes + '"></progress>' : '';
-  const dns = data.dns_enabled === true ? diagnosticValue(data.dns_failures, ' 次查询')
-    : data.dns_enabled === false ? '未启用' : '不可用';
-  document.getElementById('errors-data').innerHTML =
-    '<p class="diagnostic-meta">服务启动于 ' + localTime(data.started_at) + ' · 最近采样 ' + localTime(data.sampled_at) + '</p>' +
+  const queueText = hasQueue
+    ? '当前队列 ' + Math.ceil(udp.pending_bytes / 1024).toLocaleString() + ' / ' + Math.round(udp.pending_limit / 1024).toLocaleString() + ' KiB'
+    : '当前队列 不可用';
+  const queueProgress = hasQueue
+    ? '<progress aria-label="发送队列占用" max="' + udp.pending_limit + '" value="' + udp.pending_bytes + '"></progress>'
+    : '';
+
+  const dnsFailRow = dns.enabled === false
+    ? '<div><dt>查询失败</dt><dd class="val-muted">未启用</dd></div><div><dt>主上游失败后回退</dt><dd class="val-muted">未启用</dd></div>'
+    : diagnosticRow('查询失败', dns.failures, ' 次查询', true) + diagnosticRow('主上游失败后回退', dns.fallbacks, ' 次查询', true);
+
+  const anomalySection = '<div class="stats-section-head"><h2>异常明细与发送队列</h2>' +
+    '<span>连接、包、次与查询各自独立计数；UDP 发送队列显示当前实时占用</span></div>' +
     '<div class="dashboard-grid"><div class="diagnostic-stack">' +
-    '<section class="diagnostic-panel"><h2>TCP</h2><dl>' +
-    diagnosticRow('连接超限拒绝', tcp.limit_rejected, ' 个连接') +
-    diagnosticRow('路由失败', tcp.routing_failed, ' 个连接') +
-    diagnosticRow('拨号准备失败', tcp.prepare_failed, ' 个连接') +
-    diagnosticRow('最终拨号失败', tcp.dial_failed, ' 个连接') +
-    diagnosticRow('转发失败', tcp.relay_failed, ' 个连接') +
+    '<section class="diagnostic-panel"><div class="stats-panel-head"><h2>TCP 异常</h2><span class="stats-panel-sub">按连接计数</span></div><dl>' +
+    diagnosticRow('连接超限拒绝', tcpErr.limit_rejected, ' 个连接', true) +
+    diagnosticRow('路由失败', tcpErr.routing_failed, ' 个连接', true) +
+    diagnosticRow('拨号准备失败', tcpErr.prepare_failed, ' 个连接', true) +
+    diagnosticRow('拨号失败', tcpErr.dial_failed, ' 个连接', true) +
+    diagnosticRow('转发失败', tcpErr.relay_failed, ' 个连接', true) +
     '</dl></section>' +
-    '<section class="diagnostic-panel"><h2>DNS</h2><dl><div><dt>查询失败</dt><dd>' + dns +
-    '</dd></div></dl></section></div>' +
-    '<section class="diagnostic-panel"><h2>UDP</h2><p class="diagnostic-queue">发送队列 ' + queue +
-    '</p>' + progress + '<dl>' +
-    diagnosticRow('队列超预算丢包', drops.budget, ' 个包') +
-    diagnosticRow('用户态丢包', udp.dropped, ' 个包') +
-    diagnosticRow('输入异常', drops.invalid_input, ' 个包') +
-    diagnosticRow('无路由', drops.no_route, ' 个包') +
-    diagnosticRow('会话超限', drops.session_limit, ' 个包') +
-    diagnosticRow('单会话队列满', drops.queue_full, ' 个包') +
-    diagnosticRow('会话退出残留', drops.session_exit, ' 个包') +
-    diagnosticRow('内核丢包', udp.kernel_dropped, ' 个包') +
-    diagnosticRow('捕获层丢包', udp.capture_dropped, ' 个包') +
-    '</dl><h3>会话收发异常</h3><dl>' +
-    diagnosticRow('会话建立失败', failures.open, ' 次') +
-    diagnosticRow('回包准备失败', failures.reply_setup, ' 次') +
-    diagnosticRow('发送失败', failures.send, ' 次') +
-    diagnosticRow('接收失败', failures.receive, ' 次') +
-    diagnosticRow('回包发送失败', failures.reply_write, ' 次') +
-    '</dl></section></div>';
+    '<section class="diagnostic-panel"><div class="stats-panel-head"><h2>DNS 异常</h2><span class="stats-panel-sub">按查询计数</span></div><dl>' +
+    dnsFailRow +
+    '</dl></section></div>' +
+    '<section class="diagnostic-panel"><div class="stats-panel-head"><h2>UDP 发送队列与异常</h2><span class="stats-panel-sub">' + queueText + '</span></div>' +
+    queueProgress +
+    '<div class="udp-subgrid"><div><div class="udp-subgrid-title">丢包分类</div><dl>' +
+    diagnosticRow('用户态总丢包', udp.dropped, ' 个包', true) +
+    diagnosticRow('队列超预算', udpDrops.budget, ' 个包', true) +
+    diagnosticRow('单会话队列满', udpDrops.queue_full, ' 个包', true) +
+    diagnosticRow('会话超限', udpDrops.session_limit, ' 个包', true) +
+    diagnosticRow('输入异常', udpDrops.invalid_input, ' 个包', true) +
+    diagnosticRow('无可用路由', udpDrops.no_route, ' 个包', true) +
+    diagnosticRow('会话退出残留', udpDrops.session_exit, ' 个包', true) +
+    '</dl></div><div><div class="udp-subgrid-title">会话收发失败</div><dl>' +
+    diagnosticRow('会话建立失败', udpFails.open, ' 次', true) +
+    diagnosticRow('回包准备失败', udpFails.reply_setup, ' 次', true) +
+    diagnosticRow('发送失败', udpFails.send, ' 次', true) +
+    diagnosticRow('接收失败', udpFails.receive, ' 次', true) +
+    diagnosticRow('回包写入失败', udpFails.reply_write, ' 次', true) +
+    '</dl><div class="stats-divider-section"><div class="udp-subgrid-title">系统与捕获层</div><dl>' +
+    diagnosticRow('内核丢包', udp.kernel_dropped, ' 个包', true) +
+    diagnosticRow('捕获层丢包', udp.capture_dropped, ' 个包', true) +
+    '</dl></div></div></div></section></div>';
+
+  const container = document.getElementById('stats-data');
+  if (!container) return;
+  container.innerHTML = '<div class="stats-toolbar"><div class="seg-group" role="tablist" aria-label="统计时段">' +
+    rangeButtons + '</div><div class="stats-panel-sub">' + metaText + '</div></div>' +
+    kpiHtml + chartsHtml + '<div class="dashboard-grid">' + outboundPanel + dnsPanel + '</div>' + anomalySection;
+}
+
+function buildStatsDNSPanel(dns) {
+  if (dns.enabled === false) {
+    return '<section class="diagnostic-panel"><div class="stats-panel-head"><h2>DNS 解析与上游表现</h2><span class="stats-panel-sub">未启用</span></div>' +
+      '<p class="metric-sub">配置文件未启用内置 DNS 服务</p></section>';
+  }
+  const total = dns.queries || 0;
+  const lat = dns.latency || {};
+  const hitRate = Number.isFinite(dns.hit_rate) ? dns.hit_rate.toFixed(1) + '%' : '0.0%';
+  const summaryText = '总命中率 ' + hitRate + ' · 平均延迟 ' + formatLatencyMs(lat.overall_ms, total);
+
+  const items = [
+    { name: '有效缓存命中', count: dns.fresh_hits || 0, color: 'var(--pie-fresh)', ms: lat.fresh_ms },
+    { name: '过期缓存命中', count: dns.stale_hits || 0, color: 'var(--pie-stale)', ms: lat.stale_ms },
+    { name: '上游查询', count: dns.upstream_queries || 0, color: 'var(--pie-other)', ms: lat.upstream_ms },
+    { name: '查询失败', count: dns.failures || 0, color: 'var(--pie-fail)', ms: lat.failure_ms }
+  ];
+  const barSegs = total > 0
+    ? items.map(it => '<div style="width:' + ((it.count / total) * 100).toFixed(2) + '%;background:' + it.color + '"></div>').join('')
+    : '';
+  const tiles = items.map(it => {
+    const pct = total > 0 ? ((it.count / total) * 100).toFixed(1) : '0.0';
+    return '<div class="dns-tile"><div class="dns-tile-head"><span class="stats-swatch" style="background:' + it.color + '"></span><span>' + it.name + '</span></div>' +
+      '<div class="dns-tile-val">' + it.count.toLocaleString() + ' <span class="val-muted">(' + pct + '%)</span></div>' +
+      '<div class="dns-tile-sub">平均 ' + formatLatencyMs(it.ms, it.count) + '</div></div>';
+  }).join('');
+
+  const upstreams = Array.isArray(dns.upstreams) ? dns.upstreams : [];
+  const upRows = upstreams.length === 0
+    ? '<tr><td colspan="4" class="val-muted" style="text-align:center;padding:12px 0">暂无上游查询记录</td></tr>'
+    : upstreams.map(u => {
+      const failCls = (u.failures || 0) > 0 ? ' val-warn' : ' val-muted';
+      return '<tr><td><strong>' + escapeHtml(u.name) + '</strong>' +
+        (u.type ? '<span class="stats-table-type">' + escapeHtml(u.type) + '</span>' : '') + '</td>' +
+        '<td class="num">' + (u.requests || 0).toLocaleString() + '</td>' +
+        '<td class="num' + failCls + '">' + (u.failures || 0).toLocaleString() + '</td>' +
+        '<td class="num">' + formatLatencyMs(u.avg_latency_ms, u.requests) + '</td></tr>';
+    }).join('');
+
+  const reasons = [
+    ['不可缓存查询', dns.uncacheable_queries || 0],
+    ['不可缓存响应', dns.uncacheable_responses || 0],
+    ['无 SOA 否定响应', dns.negative_no_soa || 0],
+    ['系统 DNS 绕过', dns.system_bypass || 0]
+  ].map(([label, val]) => '<div class="dns-tile"><div class="dns-tile-head">' + label + '</div><div class="dns-tile-val">' + val.toLocaleString() + ' 次</div></div>').join('');
+
+  return '<section class="diagnostic-panel">' +
+    '<div class="stats-panel-head"><h2>DNS 解析与上游表现</h2><span class="stats-panel-sub">' + summaryText + '</span></div>' +
+    '<div class="ratio-track">' + barSegs + '</div>' +
+    '<div class="dns-outcome-grid">' + tiles + '</div>' +
+    '<div class="stats-table-wrap"><table class="stats-table"><thead><tr>' +
+    '<th>DNS 上游</th><th class="num">请求数</th><th class="num">失败</th><th class="num">平均延迟</th>' +
+    '</tr></thead><tbody>' + upRows + '</tbody></table></div>' +
+    '<div class="stats-divider-section"><div class="udp-subgrid-title">未进入缓存原因</div><div class="dns-miss-grid">' + reasons + '</div></div>' +
+    '</section>';
+}
+
+function buildStatsActivityChart(points, stepSeconds, rangeKey) {
+  const stepDesc = statsStepText(stepSeconds, rangeKey);
+  let series, unit = '', sub = '';
+  if (statsMetric === 'conn') {
+    sub = stepDesc + '新建 TCP 连接与 UDP 会话，悬停查看数值';
+    series = [
+      { key: 'tcp', name: 'TCP 连接', color: 'var(--chart-tcp)' },
+      { key: 'udp', name: 'UDP 会话', color: 'var(--chart-udp)' }
+    ];
+  } else if (statsMetric === 'peak') {
+    sub = stepDesc + '最高并发连接与会话数';
+    series = [
+      { key: 'tcp_peak', name: 'TCP 峰值并发', color: 'var(--chart-tcp)' },
+      { key: 'udp_peak', name: 'UDP 峰值并发', color: 'var(--chart-udp)' }
+    ];
+  } else if (statsMetric === 'dns') {
+    sub = stepDesc + ' DNS 查询量，悬停查看缓存命中率';
+    series = [
+      { key: 'dns_queries', name: 'DNS 查询量', color: 'var(--chart-dns)' }
+    ];
+  } else {
+    sub = stepDesc + ' DNS 平均处理延迟（ms）';
+    unit = ' ms';
+    series = [
+      { key: 'dns_latency_upstream_ms', name: '上游查询平均延迟', color: 'var(--chart-v6)' },
+      { key: 'dns_latency_overall_ms', name: '总体平均延迟', color: 'var(--chart-tcp)' }
+    ];
+  }
+
+  const tabs = [
+    ['conn', '连接/会话'],
+    ['peak', '并发峰值'],
+    ['dns', 'DNS 查询'],
+    ['latency', 'DNS 延迟']
+  ].map(([k, label]) => '<button class="seg-btn' + (statsMetric === k ? ' active' : '') +
+    '" onclick="setStatsMetric(\'' + k + '\')">' + label + '</button>').join('');
+
+  const legend = series.map(s => '<span class="stats-legend-item"><span class="stats-swatch" style="background:' + s.color + '"></span>' + s.name + '</span>').join('');
+
+  if (!points.length) {
+    return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>连接与解析趋势</h2><div class="stats-panel-sub">' + sub + '</div></div><div class="seg-group">' + tabs + '</div></div><p class="metric-sub">暂无走势数据</p></section>';
+  }
+
+  const W = 600, H = 160, padT = 6, padB = 6;
+  const plotH = H - padT - padB;
+  const rawMax = Math.max(4, ...series.flatMap(s => points.map(p => Number(p[s.key]) || 0))) * 1.12;
+  const niceMax = Math.ceil(rawMax / 2) * 2;
+  const xOf = i => (points.length === 1 ? W / 2 : (i / (points.length - 1)) * W);
+  const yOf = v => padT + plotH - ((Number(v) || 0) / niceMax) * plotH;
+
+  const gridLines = [0, 0.5, 1].map(r => {
+    const y = (padT + plotH * (1 - r)).toFixed(1);
+    return '<line class="chart-grid-line" x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '"/>';
+  }).join('');
+
+  const yLabels = [1, 0.5, 0].map(r => '<span>' + Math.round(niceMax * r) + unit + '</span>').join('');
+
+  const paths = series.map((s, idx) => {
+    if (points.length === 1) {
+      return '<circle cx="' + xOf(0).toFixed(1) + '" cy="' + yOf(points[0][s.key]).toFixed(1) + '" r="3.5" fill="' + s.color + '"/>';
+    }
+    const coords = points.map((p, i) => xOf(i).toFixed(1) + ',' + yOf(p[s.key]).toFixed(1)).join(' ');
+    const area = idx === 0
+      ? '<polygon points="0,' + (padT + plotH) + ' ' + coords + ' ' + W + ',' + (padT + plotH) + '" fill="' + s.color + '" fill-opacity="0.12"/>'
+      : '';
+    return area + '<polyline class="chart-line-stroke" points="' + coords + '" stroke="' + s.color + '"/>';
+  }).join('');
+
+  const focusDots = series.map((s, idx) =>
+    '<div id="stats-act-dot-' + idx + '" class="chart-dot" style="display:none;background:' + s.color + '"></div>'
+  ).join('');
+
+  const xLabels = buildStatsXLabels(points, stepSeconds);
+  const hitRects = points.map((_, i) => {
+    const cx = xOf(i);
+    const left = i === 0 ? 0 : (xOf(i - 1) + cx) / 2;
+    const right = i === points.length - 1 ? W : (cx + xOf(i + 1)) / 2;
+    const width = Math.max(4, right - left);
+    return '<rect class="chart-hit" x="' + left.toFixed(1) + '" y="' + padT + '" width="' + width.toFixed(1) + '" height="' + plotH +
+      '" fill="transparent" onmouseenter="showStatsActivityTip(event,' + i + ')" onmousemove="moveChartTooltip(event,\'stats-act-tip\',\'stats-act-wrap\')" onmouseleave="hideStatsActivityTip()"/>';
+  }).join('');
+
+  statsActivityGeo = { series, stepSeconds, xOf, yOf, W, H };
+
+  return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>连接与解析趋势</h2><div class="stats-panel-sub">' + sub + '</div></div>' +
+    '<div class="seg-group">' + tabs + '</div></div>' +
+    '<div class="stats-legend">' + legend + '</div>' +
+    '<div class="chart-wrap" id="stats-act-wrap"><div id="stats-act-tip" class="chart-tooltip"></div>' +
+    '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="连接与解析趋势">' +
+    gridLines + paths + hitRects +
+    '</svg>' +
+    '<div id="stats-act-guide" class="chart-guide-v" style="display:none"></div>' +
+    focusDots +
+    '</div></div>' +
+    '<div class="chart-x-axis">' + xLabels + '</div>' +
+    '</div></section>';
+}
+
+function buildStatsErrorChart(points, stepSeconds, rangeKey) {
+  const stepDesc = statsStepText(stepSeconds, rangeKey);
+  const totals = points.map(p => (p.tcp_errors || 0) + (p.udp_dropped || 0) + (p.udp_failures || 0) + (p.dns_failures || 0));
+  const peak = totals.length ? Math.max(...totals) : 0;
+  const sub = peak === 0 ? '当前时段没有异常记录' : stepDesc + '异常分布，悬停可查看各项明细';
+
+  const legend = '<div class="stats-legend">' +
+    '<span class="stats-legend-item"><span class="stats-swatch" style="background:var(--chart-err)"></span>TCP 异常</span>' +
+    '<span class="stats-legend-item"><span class="stats-swatch" style="background:var(--chart-warn)"></span>UDP 丢包</span>' +
+    '<span class="stats-legend-item"><span class="stats-swatch" style="background:var(--chart-udp-fail)"></span>UDP 失败</span>' +
+    '<span class="stats-legend-item"><span class="stats-swatch" style="background:var(--chart-dns-fail)"></span>DNS 失败</span>' +
+    '</div>';
+
+  if (!points.length) {
+    return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>异常与丢包趋势</h2><div class="stats-panel-sub">' + sub + '</div></div></div>' + legend + '<p class="metric-sub">暂无走势数据</p></section>';
+  }
+
+  const W = 600, H = 160, padT = 6, padB = 6;
+  const plotH = H - padT - padB;
+  const niceMax = Math.max(4, Math.ceil((peak * 1.15) / 2) * 2);
+
+  const gridLines = [0, 0.5, 1].map(r => {
+    const y = (padT + plotH * (1 - r)).toFixed(1);
+    return '<line class="chart-grid-line" x1="0" y1="' + y + '" x2="' + W + '" y2="' + y + '"/>';
+  }).join('');
+
+  const yLabels = [1, 0.5, 0].map(r => '<span>' + Math.round(niceMax * r) + '</span>').join('');
+
+  const step = W / points.length;
+  const barW = Math.max(6, Math.min(24, step * 0.56));
+  const bars = points.map((p, i) => {
+    const cx = step * (i + 0.5);
+    const x = cx - barW / 2;
+    const segs = [
+      { val: p.tcp_errors || 0, color: 'var(--chart-err)' },
+      { val: p.udp_dropped || 0, color: 'var(--chart-warn)' },
+      { val: p.udp_failures || 0, color: 'var(--chart-udp-fail)' },
+      { val: p.dns_failures || 0, color: 'var(--chart-dns-fail)' }
+    ];
+    let yCursor = padT + plotH;
+    const rects = segs.map(s => {
+      if (s.val <= 0) return '';
+      const h = Math.max(2, (s.val / niceMax) * plotH);
+      yCursor -= h;
+      return '<rect x="' + x.toFixed(1) + '" y="' + yCursor.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" fill="' + s.color + '"/>';
+    }).join('');
+    const hit = '<rect class="chart-hit" x="' + (step * i).toFixed(1) + '" y="' + padT + '" width="' + step.toFixed(1) + '" height="' + plotH +
+      '" fill="transparent" onmouseenter="showStatsErrorTip(event,' + i + ',' + stepSeconds + ')" onmousemove="moveChartTooltip(event,\'stats-err-tip\',\'stats-err-wrap\')" onmouseleave="hideStatsErrorTip()"/>';
+    return rects + hit;
+  }).join('');
+
+  const xLabels = buildStatsXLabels(points, stepSeconds);
+
+  return '<section class="diagnostic-panel"><div class="stats-panel-head"><div><h2>异常与丢包趋势</h2><div class="stats-panel-sub">' + sub + '</div></div></div>' +
+    legend +
+    '<div class="chart-wrap" id="stats-err-wrap"><div id="stats-err-tip" class="chart-tooltip"></div>' +
+    '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="异常与丢包趋势">' +
+    gridLines + bars +
+    '</svg></div></div>' +
+    '<div class="chart-x-axis">' + xLabels + '</div>' +
+    '</div></section>';
+}
+
+function buildStatsXLabels(points, stepSeconds) {
+  if (points.length === 1) {
+    return '<span>' + formatPointLabel(points[0].timestamp, stepSeconds) + '</span>';
+  }
+  const indices = Array.from(new Set([0, Math.floor((points.length - 1) * 0.33), Math.floor((points.length - 1) * 0.66), points.length - 1]));
+  return indices.map(idx => '<span>' + formatPointLabel(points[idx].timestamp, stepSeconds) + '</span>').join('');
+}
+
+function showStatsActivityTip(event, idx) {
+  const p = statsPointsCache[idx];
+  const geo = statsActivityGeo;
+  if (!p || !geo) return;
+  const xPct = ((geo.xOf(idx) / geo.W) * 100).toFixed(3) + '%';
+  const guide = document.getElementById('stats-act-guide');
+  if (guide) { guide.style.left = xPct; guide.style.display = ''; }
+  geo.series.forEach((s, si) => {
+    const dot = document.getElementById('stats-act-dot-' + si);
+    if (dot) {
+      dot.style.left = xPct;
+      dot.style.top = ((geo.yOf(p[s.key]) / geo.H) * 100).toFixed(3) + '%';
+      dot.style.display = '';
+    }
+  });
+  const tip = document.getElementById('stats-act-tip');
+  if (!tip) return;
+  let body = '';
+  if (statsMetric === 'conn') {
+    body = '<div>TCP 连接：<b>' + (p.tcp || 0).toLocaleString() + ' 次</b></div>' +
+      '<div>UDP 会话：<b>' + (p.udp || 0).toLocaleString() + ' 个</b></div>';
+  } else if (statsMetric === 'peak') {
+    body = '<div>TCP 峰值并发：<b>' + (p.tcp_peak || 0).toLocaleString() + '</b></div>' +
+      '<div>UDP 峰值并发：<b>' + (p.udp_peak || 0).toLocaleString() + '</b></div>';
+  } else if (statsMetric === 'dns') {
+    body = '<div>DNS 查询：<b>' + (p.dns_queries || 0).toLocaleString() + ' 次</b></div>' +
+      '<div>缓存命中率：<b>' + (Number.isFinite(p.dns_hit_rate) ? p.dns_hit_rate.toFixed(1) : '0.0') + '%</b></div>';
+  } else {
+    body = '<div>上游平均延迟：<b>' + formatLatencyMs(p.dns_latency_upstream_ms, p.dns_queries) + '</b></div>' +
+      '<div>总体平均延迟：<b>' + formatLatencyMs(p.dns_latency_overall_ms, p.dns_queries) + '</b></div>' +
+      '<div>缓存命中延迟：<b>' + formatLatencyMs(p.dns_latency_fresh_ms, p.dns_queries) + '</b></div>';
+  }
+  tip.innerHTML = '<div class="chart-tooltip-time">' + formatPointLabel(p.timestamp, geo.stepSeconds) + '</div>' + body;
+  tip.classList.add('visible');
+  moveChartTooltip(event, 'stats-act-tip', 'stats-act-wrap');
+}
+
+function hideStatsActivityTip() {
+  const tip = document.getElementById('stats-act-tip');
+  if (tip) tip.classList.remove('visible');
+  const guide = document.getElementById('stats-act-guide');
+  if (guide) guide.style.display = 'none';
+  if (statsActivityGeo) {
+    statsActivityGeo.series.forEach((_, si) => {
+      const dot = document.getElementById('stats-act-dot-' + si);
+      if (dot) dot.style.display = 'none';
+    });
+  }
+}
+
+function showStatsErrorTip(event, idx, stepSeconds) {
+  const p = statsPointsCache[idx];
+  const tip = document.getElementById('stats-err-tip');
+  if (!p || !tip) return;
+  tip.innerHTML = '<div class="chart-tooltip-time">' + formatPointLabel(p.timestamp, stepSeconds) + '</div>' +
+    '<div>TCP 异常：<b>' + (p.tcp_errors || 0).toLocaleString() + ' 个连接</b></div>' +
+    '<div>UDP 丢包：<b>' + (p.udp_dropped || 0).toLocaleString() + ' 个包</b></div>' +
+    '<div>UDP 失败：<b>' + (p.udp_failures || 0).toLocaleString() + ' 次</b></div>' +
+    '<div>DNS 失败：<b>' + (p.dns_failures || 0).toLocaleString() + ' 次查询</b></div>';
+  tip.classList.add('visible');
+  moveChartTooltip(event, 'stats-err-tip', 'stats-err-wrap');
+}
+
+function hideStatsErrorTip() {
+  const tip = document.getElementById('stats-err-tip');
+  if (tip) tip.classList.remove('visible');
 }
 
 // 快捷操作
