@@ -106,6 +106,10 @@ function cancelPageRequests() {
   overviewInFlight = false;
   diagnosticController?.abort();
   diagnosticController = null;
+  statsActHover = null;
+  statsErrHover = null;
+  perfHover.cpu = null;
+  perfHover.rss = null;
   if (currentTab === 'performance') performanceGap = true;
 }
 
@@ -500,10 +504,13 @@ let statsMetric = 'conn';
 let lastStatsPayload = '';
 let statsPointsCache = [];
 let statsActivityGeo = null;
+let statsActHover = null;
+let statsErrHover = null;
 let performanceSamples = [];
 let performanceStartedAt;
 let performanceGap = true;
 const perfChartGeo = {};
+const perfHover = { cpu: null, rss: null };
 
 async function fetchDiagnostic(tab, force) {
   if (diagnosticController && !force) return;
@@ -546,12 +553,15 @@ function setStatsRange(range) {
   if (statsRange === range) return;
   statsRange = range;
   lastStatsPayload = '';
+  statsActHover = null;
+  statsErrHover = null;
   fetchDiagnostic('stats', true);
 }
 
 function setStatsMetric(metric) {
   if (statsMetric === metric) return;
   statsMetric = metric;
+  statsActHover = null;
   const cached = diagnosticSnapshots.stats;
   if (cached) renderStats(cached, true);
 }
@@ -718,7 +728,7 @@ function trendChart(title, kind, field, minimumScale, unit, color) {
     const right = Math.min(W, (cx + nextX) / 2);
     const width = Math.max(3, right - left);
     return '<rect class="chart-hit" x="' + left.toFixed(1) + '" y="' + padT + '" width="' + width.toFixed(1) + '" height="' + plotH +
-      '" fill="transparent" onmouseenter="showPerfTooltip(event,\'' + kind + '\',' + idx + ')" onmousemove="moveChartTooltip(event,\'perf-tip-' + kind + '\',\'perf-wrap-' + kind + '\')" onmouseleave="hidePerfTooltip(\'' + kind + '\')"/>';
+      '" fill="transparent" onmouseenter="showPerfTooltip(event,\'' + kind + '\',' + idx + ')" onmousemove="movePerfTooltip(event,\'' + kind + '\')"/>';
   }).join('');
 
   perfChartGeo[kind] = { end, scale, field, W, H, padT, plotH };
@@ -729,7 +739,7 @@ function trendChart(title, kind, field, minimumScale, unit, color) {
     '<div class="chart-wrap" id="perf-wrap-' + kind + '">' +
     '<div id="perf-tip-' + kind + '" class="chart-tooltip"></div>' +
     '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
-    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="' + title + '">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="' + title + '" onmouseleave="hidePerfTooltip(\'' + kind + '\')">' +
     gridLines + lines + hitRects +
     '</svg>' +
     '<div id="perf-guide-' + kind + '" class="chart-guide-v" style="display:none"></div>' +
@@ -743,6 +753,7 @@ function showPerfTooltip(event, kind, idx) {
   const sample = performanceSamples[idx];
   const geo = perfChartGeo[kind];
   if (!sample || !geo || !Number.isFinite(sample[geo.field])) return;
+  perfHover[kind] = { idx, clientX: event.clientX, clientY: event.clientY };
   const xPct = Math.max(0, Math.min(100, ((sample.time - geo.end + 300000) / 300000) * 100));
   const yPct = ((geo.padT + geo.plotH - (sample[geo.field] / geo.scale) * geo.plotH) / geo.H) * 100;
   const guide = document.getElementById('perf-guide-' + kind);
@@ -764,7 +775,16 @@ function showPerfTooltip(event, kind, idx) {
   moveChartTooltip(event, 'perf-tip-' + kind, 'perf-wrap-' + kind);
 }
 
+function movePerfTooltip(event, kind) {
+  if (perfHover[kind]) {
+    perfHover[kind].clientX = event.clientX;
+    perfHover[kind].clientY = event.clientY;
+  }
+  moveChartTooltip(event, 'perf-tip-' + kind, 'perf-wrap-' + kind);
+}
+
 function hidePerfTooltip(kind) {
+  perfHover[kind] = null;
   const tip = document.getElementById('perf-tip-' + kind);
   if (tip) tip.classList.remove('visible');
   const guide = document.getElementById('perf-guide-' + kind);
@@ -804,6 +824,12 @@ function renderPerformance(data) {
     '<div class="dashboard-grid">' +
     trendChart('CPU 占用率', 'cpu', 'cpu', 100, '%', 'var(--chart-tcp)') +
     trendChart('常驻内存', 'rss', 'rss', 1, ' MiB', 'var(--chart-dns)') + '</div>';
+  for (const kind of ['cpu', 'rss']) {
+    const h = perfHover[kind];
+    if (h && h.idx < performanceSamples.length) {
+      showPerfTooltip(h, kind, h.idx);
+    }
+  }
 }
 
 function statsStepText(stepSeconds, rangeKey) {
@@ -831,7 +857,8 @@ function formatOutboundType(type) {
 
 function renderStats(data, forceRender = false) {
   if (!data) return;
-  const sig = statsMetric + ':' + JSON.stringify(data);
+  const { sampled_at: _ignoredSampledAt, ...stableData } = data;
+  const sig = statsMetric + ':' + JSON.stringify(stableData);
   if (!forceRender && sig === lastStatsPayload) return;
   lastStatsPayload = sig;
 
@@ -989,6 +1016,13 @@ function renderStats(data, forceRender = false) {
   container.innerHTML = '<div class="stats-toolbar"><div class="seg-group" role="tablist" aria-label="统计时段">' +
     rangeButtons + '</div><div class="stats-panel-sub">' + metaText + '</div></div>' +
     kpiHtml + chartsHtml + '<div class="dashboard-grid">' + outboundPanel + dnsPanel + '</div>' + anomalySection;
+
+  if (statsActHover && statsActHover.idx < points.length) {
+    showStatsActivityTip(statsActHover, statsActHover.idx);
+  }
+  if (statsErrHover && statsErrHover.idx < points.length) {
+    showStatsErrorTip(statsErrHover, statsErrHover.idx, data.step_seconds || 3600);
+  }
 }
 
 function buildStatsDNSPanel(dns) {
@@ -1126,7 +1160,7 @@ function buildStatsActivityChart(points, stepSeconds, rangeKey) {
     const right = i === points.length - 1 ? W : (cx + xOf(i + 1)) / 2;
     const width = Math.max(4, right - left);
     return '<rect class="chart-hit" x="' + left.toFixed(1) + '" y="' + padT + '" width="' + width.toFixed(1) + '" height="' + plotH +
-      '" fill="transparent" onmouseenter="showStatsActivityTip(event,' + i + ')" onmousemove="moveChartTooltip(event,\'stats-act-tip\',\'stats-act-wrap\')" onmouseleave="hideStatsActivityTip()"/>';
+      '" fill="transparent" onmouseenter="showStatsActivityTip(event,' + i + ')" onmousemove="moveStatsActivityTip(event)"/>';
   }).join('');
 
   statsActivityGeo = { series, stepSeconds, xOf, yOf, W, H };
@@ -1136,7 +1170,7 @@ function buildStatsActivityChart(points, stepSeconds, rangeKey) {
     '<div class="stats-legend">' + legend + '</div>' +
     '<div class="chart-wrap" id="stats-act-wrap"><div id="stats-act-tip" class="chart-tooltip"></div>' +
     '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
-    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="连接与解析趋势">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="连接与解析趋势" onmouseleave="hideStatsActivityTip()">' +
     gridLines + paths + hitRects +
     '</svg>' +
     '<div id="stats-act-guide" class="chart-guide-v" style="display:none"></div>' +
@@ -1193,7 +1227,7 @@ function buildStatsErrorChart(points, stepSeconds, rangeKey) {
       return '<rect x="' + x.toFixed(1) + '" y="' + yCursor.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" fill="' + s.color + '"/>';
     }).join('');
     const hit = '<rect class="chart-hit" x="' + (step * i).toFixed(1) + '" y="' + padT + '" width="' + step.toFixed(1) + '" height="' + plotH +
-      '" fill="transparent" onmouseenter="showStatsErrorTip(event,' + i + ',' + stepSeconds + ')" onmousemove="moveChartTooltip(event,\'stats-err-tip\',\'stats-err-wrap\')" onmouseleave="hideStatsErrorTip()"/>';
+      '" fill="transparent" onmouseenter="showStatsErrorTip(event,' + i + ',' + stepSeconds + ')" onmousemove="moveStatsErrorTip(event)"/>';
     return rects + hit;
   }).join('');
 
@@ -1203,7 +1237,7 @@ function buildStatsErrorChart(points, stepSeconds, rangeKey) {
     legend +
     '<div class="chart-wrap" id="stats-err-wrap"><div id="stats-err-tip" class="chart-tooltip"></div>' +
     '<div class="chart-body"><div class="chart-y-axis">' + yLabels + '</div><div class="chart-stage">' +
-    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="异常与丢包趋势">' +
+    '<svg class="stats-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="异常与丢包趋势" onmouseleave="hideStatsErrorTip()">' +
     gridLines + bars +
     '</svg></div></div>' +
     '<div class="chart-x-axis">' + xLabels + '</div>' +
@@ -1222,6 +1256,7 @@ function showStatsActivityTip(event, idx) {
   const p = statsPointsCache[idx];
   const geo = statsActivityGeo;
   if (!p || !geo) return;
+  statsActHover = { idx, clientX: event.clientX, clientY: event.clientY };
   const xPct = ((geo.xOf(idx) / geo.W) * 100).toFixed(3) + '%';
   const guide = document.getElementById('stats-act-guide');
   if (guide) { guide.style.left = xPct; guide.style.display = ''; }
@@ -1255,7 +1290,16 @@ function showStatsActivityTip(event, idx) {
   moveChartTooltip(event, 'stats-act-tip', 'stats-act-wrap');
 }
 
+function moveStatsActivityTip(event) {
+  if (statsActHover) {
+    statsActHover.clientX = event.clientX;
+    statsActHover.clientY = event.clientY;
+  }
+  moveChartTooltip(event, 'stats-act-tip', 'stats-act-wrap');
+}
+
 function hideStatsActivityTip() {
+  statsActHover = null;
   const tip = document.getElementById('stats-act-tip');
   if (tip) tip.classList.remove('visible');
   const guide = document.getElementById('stats-act-guide');
@@ -1272,6 +1316,7 @@ function showStatsErrorTip(event, idx, stepSeconds) {
   const p = statsPointsCache[idx];
   const tip = document.getElementById('stats-err-tip');
   if (!p || !tip) return;
+  statsErrHover = { idx, clientX: event.clientX, clientY: event.clientY };
   tip.innerHTML = '<div class="chart-tooltip-time">' + formatPointLabel(p.timestamp, stepSeconds) + '</div>' +
     '<div>TCP 异常：<b>' + (p.tcp_errors || 0).toLocaleString() + ' 个连接</b></div>' +
     '<div>UDP 丢包：<b>' + (p.udp_dropped || 0).toLocaleString() + ' 个包</b></div>' +
@@ -1281,7 +1326,16 @@ function showStatsErrorTip(event, idx, stepSeconds) {
   moveChartTooltip(event, 'stats-err-tip', 'stats-err-wrap');
 }
 
+function moveStatsErrorTip(event) {
+  if (statsErrHover) {
+    statsErrHover.clientX = event.clientX;
+    statsErrHover.clientY = event.clientY;
+  }
+  moveChartTooltip(event, 'stats-err-tip', 'stats-err-wrap');
+}
+
 function hideStatsErrorTip() {
+  statsErrHover = null;
   const tip = document.getElementById('stats-err-tip');
   if (tip) tip.classList.remove('visible');
 }

@@ -163,6 +163,13 @@ test('统计页区分零值、未启用和缺失，使用实际队列预算并�
   ctx.showStatsActivityTip({ clientX: 120, clientY: 60 }, 1);
   assert.equal(element('stats-act-tip').classList.contains('visible'), true);
   assert.match(element('stats-act-tip').innerHTML, /TCP 连接：<b>6 次<\/b>/);
+  // 2 秒轮询数据更新后，悬停气泡同步保持可见并刷新数值不闪烁
+  const updatedReport = structuredClone(baseReport);
+  updatedReport.sampled_at = '2026-12-26T17:00:02Z';
+  updatedReport.points[1].tcp = 9;
+  ctx.renderStats(updatedReport);
+  assert.equal(element('stats-act-tip').classList.contains('visible'), true);
+  assert.match(element('stats-act-tip').innerHTML, /TCP 连接：<b>9 次<\/b>/);
   ctx.hideStatsActivityTip();
   assert.equal(element('stats-act-tip').classList.contains('visible'), false);
 

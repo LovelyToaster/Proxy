@@ -1125,7 +1125,6 @@ body {
   color: var(--text);
   font-variant-numeric: tabular-nums;
   opacity: 0;
-  transition: opacity 0.12s ease;
 }
 
 .chart-tooltip.visible {
