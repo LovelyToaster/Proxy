@@ -282,7 +282,7 @@ function renderOverview(data, forceRender = false) {
       if (outboundFooter) {
         outboundFooter.innerHTML = `
           <span>出站出口总数：${keys.length}</span>
-          <span>近 24 小时累计：${total.toLocaleString()}</span>
+          <span>累计连接与会话：${total.toLocaleString()}</span>
         `;
       }
     }
@@ -331,7 +331,7 @@ function renderOverview(data, forceRender = false) {
       if (dnsUpstreamFooter) {
         dnsUpstreamFooter.innerHTML = `
           <span>上游服务器数：${keys.length}</span>
-          <span>近 24 小时解析：${total.toLocaleString()}</span>
+          <span>累计总解析请求：${total.toLocaleString()}</span>
         `;
       }
     }
