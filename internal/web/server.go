@@ -15,6 +15,7 @@ import (
 	"proxy.local/m0/internal/logbuffer"
 	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/session"
+	"proxy.local/m0/internal/stats"
 )
 
 // ActiveConn represents an active TCP connection summary.
@@ -102,6 +103,7 @@ type ErrorsData struct {
 type Provider interface {
 	Overview() (OverviewData, error)
 	Errors() (ErrorsData, error)
+	Stats(rangeKey string) (stats.Report, error)
 	Logs(after uint64) logbuffer.Snapshot
 	LogLevel() logging.LevelStatus
 	SetLogLevel(level string) (logging.LevelStatus, error)
@@ -136,6 +138,7 @@ func New(listen string, provider Provider, startedAt time.Time) (*Server, error)
 	mux := http.NewServeMux()
 	mux.Handle("/", AssetHandler())
 	mux.HandleFunc("/api/overview", s.handleOverview)
+	mux.HandleFunc("/api/stats", s.handleStats)
 	mux.HandleFunc("/api/performance", s.handlePerformance)
 	mux.HandleFunc("/api/errors", s.handleErrors)
 	mux.HandleFunc("/api/logs", s.handleLogs)
@@ -215,6 +218,21 @@ func (s *Server) handleErrors(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data, err := s.provider.Errors()
+	writeDiagnostic(w, data, err)
+}
+
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rangeKey, err := stats.ParseRange(r.URL.Query().Get("range"))
+	if err != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, err := s.provider.Stats(rangeKey)
 	writeDiagnostic(w, data, err)
 }
 

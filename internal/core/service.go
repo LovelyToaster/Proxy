@@ -28,6 +28,7 @@ import (
 	"proxy.local/m0/internal/outbound"
 	"proxy.local/m0/internal/routing"
 	"proxy.local/m0/internal/session"
+	"proxy.local/m0/internal/stats"
 	"proxy.local/m0/internal/stream"
 	"proxy.local/m0/internal/web"
 )
@@ -55,36 +56,44 @@ type routeSnapshot struct {
 }
 
 type state struct {
-	configPath        string
-	lifecycle         context.Context
-	startedAt         time.Time
-	tcpRejected       atomic.Uint64
-	tcpRoutingFailed  atomic.Uint64
-	tcpPrepareFailed  atomic.Uint64
-	tcpDialFailed     atomic.Uint64
-	tcpRelayFailed    atomic.Uint64
-	lastRejectWarning time.Time
-	configSnapshot    *config.Snapshot // guarded by updates
-	applyAutostart    func(bool) error
-	runtimeDirectory  string
-	mu                sync.Mutex
-	updates           sync.Mutex
-	snap              atomic.Pointer[routeSnapshot]
-	cfg               config.Config
-	routes            *routing.Table
-	generation        uint64
-	nextID            uint64
-	active            map[uint64]connection
-	connected         map[string]uint64
-	udp               *session.UDP
-	kernelUDPDrops    func() (uint64, error)
-	captureUDPDrops   func() (uint64, error)
-	captureStats      func() any
-	captureGuard      atomic.Pointer[capture.Guard]
-	dns               *dnsengine.Engine
-	store             geodata.Store
-	geo               geodata.Manifest
-	geoTimer          chan struct{}
+	configPath             string
+	lifecycle              context.Context
+	startedAt              time.Time
+	tcpRejected            atomic.Uint64
+	tcpRoutingFailed       atomic.Uint64
+	tcpPrepareFailed       atomic.Uint64
+	tcpDialFailed          atomic.Uint64
+	tcpRelayFailed         atomic.Uint64
+	tcpIPv4                atomic.Uint64
+	tcpIPv6                atomic.Uint64
+	ipv6Attempts           atomic.Uint64
+	ipv6Fallbacks          atomic.Uint64
+	lastRejectWarning      time.Time
+	configSnapshot         *config.Snapshot // guarded by updates
+	applyAutostart         func(bool) error
+	runtimeDirectory       string
+	mu                     sync.Mutex
+	updates                sync.Mutex
+	snap                   atomic.Pointer[routeSnapshot]
+	cfg                    config.Config
+	routes                 *routing.Table
+	generation             uint64
+	nextID                 uint64
+	active                 map[uint64]connection
+	connected              map[string]uint64
+	tcpOutboundFailed      map[string]uint64
+	tcpOutboundRelayFailed map[string]uint64
+	udp                    *session.UDP
+	kernelUDPDrops         func() (uint64, error)
+	captureUDPDrops        func() (uint64, error)
+	captureStats           func() any
+	captureGuard           atomic.Pointer[capture.Guard]
+	dns                    *dnsengine.Engine
+	statsStore             *stats.Store
+	statsTimer             chan struct{}
+	store                  geodata.Store
+	geo                    geodata.Manifest
+	geoTimer               chan struct{}
 }
 
 func Check(path string) error {
@@ -166,7 +175,33 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	state := &state{lifecycle: ctx, startedAt: time.Now(), cfg: cfg, routes: routes, generation: 1, active: make(map[uint64]connection), connected: make(map[string]uint64), store: store, geo: manifest, geoTimer: make(chan struct{}, 1)}
+	state := &state{
+		lifecycle:              ctx,
+		startedAt:              time.Now(),
+		cfg:                    cfg,
+		routes:                 routes,
+		generation:             1,
+		active:                 make(map[uint64]connection),
+		connected:              make(map[string]uint64),
+		tcpOutboundFailed:      make(map[string]uint64),
+		tcpOutboundRelayFailed: make(map[string]uint64),
+		statsTimer:             make(chan struct{}, 1),
+		store:                  store,
+		geo:                    manifest,
+		geoTimer:               make(chan struct{}, 1),
+	}
+	if cfg.Stats.IsEnabled() {
+		state.statsStore = stats.NewStore(stats.Options{
+			StartedAt:      state.startedAt,
+			RetentionDays:  cfg.Stats.Persist.RetentionDays,
+			PersistEnabled: cfg.Stats.Persist.IsEnabled(),
+			PersistFile:    cfg.Stats.Persist.File,
+			SyncInterval:   cfg.Stats.Persist.SyncInterval,
+		})
+		if err := state.statsStore.Load(state.startedAt); err != nil {
+			logging.Warnf("stats persistence: load failed: %v", err)
+		}
+	}
 	state.runtimeDirectory = directory
 	state.configPath = path
 	state.configSnapshot = source
@@ -179,6 +214,9 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	defer state.dns.Close()
 	state.snap.Store(state.buildRouteSnapshot(cfg, routes, 1))
 	state.udp = session.NewUDPWithLookup(state.newUDPLookup)
+	if state.statsStore != nil {
+		state.udp.SetActiveObserver(state.statsStore.ObserveUDPActive)
+	}
 	defer state.udp.Close()
 
 	control, err := ipc.Listen(directory, cfg.Service.StatusGroup)
@@ -270,6 +308,8 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	}
 	geoDone := make(chan struct{})
 	go func() { defer close(geoDone); state.autoGeo(ctx) }()
+	statsDone := make(chan struct{})
+	go func() { defer close(statsDone); state.autoStats(ctx) }()
 	sessions, closeSessions := context.WithCancel(context.Background())
 	defer closeSessions()
 	var acceptors, connections sync.WaitGroup
@@ -336,6 +376,14 @@ func ServeReadyManaged(parent context.Context, path, directory string, ready fun
 	}
 	ipcWorkers.Wait()
 	<-geoDone
+	<-statsDone
+	if state.statsStore != nil {
+		now := time.Now()
+		state.statsStore.Collect(now, state.statsSnapshot())
+		if saveErr := state.statsStore.Save(now); saveErr != nil {
+			logging.Warnf("stats persistence: save failed: %v", saveErr)
+		}
+	}
 	state.updates.Lock()
 	state.updates.Unlock()
 	return err
@@ -496,11 +544,21 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		s.nextID++
 		id := s.nextID
 		s.active[id] = connection{id, source, target, name, snap.generation, time.Now()}
+		if s.statsStore != nil {
+			s.statsStore.ObserveTCPActive(len(s.active))
+		}
 		s.mu.Unlock()
 
 		workers.Go(func() {
 			defer closeTCP()
-			defer func() { s.mu.Lock(); delete(s.active, id); s.mu.Unlock() }()
+			defer func() {
+				s.mu.Lock()
+				delete(s.active, id)
+				if s.statsStore != nil {
+					s.statsStore.ObserveTCPActive(len(s.active))
+				}
+				s.mu.Unlock()
+			}()
 			stopClient := context.AfterFunc(ctx, func() { tcp.Close() })
 			defer stopClient()
 			if isDNS {
@@ -514,6 +572,12 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 				if err != nil {
 					if ctx.Err() == nil {
 						s.tcpPrepareFailed.Add(1)
+						s.mu.Lock()
+						if s.tcpOutboundFailed == nil {
+							s.tcpOutboundFailed = make(map[string]uint64)
+						}
+						s.tcpOutboundFailed[name]++
+						s.mu.Unlock()
 						logging.Warnf("TCP redirect records: %v", err)
 					}
 					return
@@ -523,6 +587,12 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			if err != nil {
 				if ctx.Err() == nil {
 					s.tcpDialFailed.Add(1)
+					s.mu.Lock()
+					if s.tcpOutboundFailed == nil {
+						s.tcpOutboundFailed = make(map[string]uint64)
+					}
+					s.tcpOutboundFailed[name]++
+					s.mu.Unlock()
 					logging.Warnf("TCP dial %s via %s: %v", target, name, err)
 				}
 				return
@@ -536,8 +606,19 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			s.mu.Lock()
 			s.connected[name]++
 			s.mu.Unlock()
+			if dialedTarget.Addr().Unmap().Is6() {
+				s.tcpIPv6.Add(1)
+			} else {
+				s.tcpIPv4.Add(1)
+			}
 			if err := stream.Relay(tcp, upstream, network.IdleTimeout); err != nil && ctx.Err() == nil {
 				s.tcpRelayFailed.Add(1)
+				s.mu.Lock()
+				if s.tcpOutboundRelayFailed == nil {
+					s.tcpOutboundRelayFailed = make(map[string]uint64)
+				}
+				s.tcpOutboundRelayFailed[name]++
+				s.mu.Unlock()
 				logging.Warnf("TCP relay %s via %s: %v", target, name, err)
 			}
 		})
@@ -562,6 +643,7 @@ func (s *state) dialTCPOutbound(
 		return conn, target, err
 	}
 
+	s.ipv6Attempts.Add(1)
 	deadline := time.Now().Add(network.ConnectTimeout)
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
@@ -582,7 +664,11 @@ func (s *state) dialTCPOutbound(
 	if remaining <= 0 {
 		return nil, netip.AddrPort{}, context.DeadlineExceeded
 	}
-	return outbound.DialWithFallback(ctx, dialer, proxy, target, fallbacks, network.EffectiveIPv6FallbackDelay(), remaining)
+	conn, dialedTarget, err := outbound.DialWithFallback(ctx, dialer, proxy, target, fallbacks, network.EffectiveIPv6FallbackDelay(), remaining)
+	if err == nil && dialedTarget != target && dialedTarget.Addr().Unmap().Is4() {
+		s.ipv6Fallbacks.Add(1)
+	}
+	return conn, dialedTarget, err
 }
 
 func (s *state) serveIPC(ctx context.Context, listener net.Listener, path string, stop func(), readOnly bool) {
@@ -655,6 +741,9 @@ func (s *state) handle(ctx context.Context, command, path string) (any, error) {
 		}
 		return logbuffer.Default.Read(after), nil
 	}
+	if strings.HasPrefix(command, "stats:") {
+		return s.Stats(strings.TrimPrefix(command, "stats:"))
+	}
 	switch command {
 	case "geo-status":
 		return s.geoStatus(), nil
@@ -701,11 +790,12 @@ func (s *state) handle(ctx context.Context, command, path string) (any, error) {
 }
 
 func (s *state) Overview() (web.OverviewData, error) {
-	s.mu.Lock()
-	connected := make(map[string]uint64, len(s.connected))
-	for k, v := range s.connected {
-		connected[k] = v
+	rep, err := s.Stats(stats.Range24H)
+	if err != nil {
+		return web.OverviewData{}, err
 	}
+
+	s.mu.Lock()
 	activeSnap := make([]connection, 0, len(s.active))
 	for _, item := range s.active {
 		activeSnap = append(activeSnap, item)
@@ -730,7 +820,45 @@ func (s *state) Overview() (web.OverviewData, error) {
 	}
 	sort.Slice(activeConns, func(i, j int) bool { return activeConns[i].ID < activeConns[j].ID })
 
-	udp := s.udpStats()
+	summary := rep.Summary
+	connected := make(map[string]uint64, len(summary.Outbounds))
+	udpOpened := make(map[string]uint64, len(summary.Outbounds))
+	for _, ob := range summary.Outbounds {
+		if total := ob.TCP + ob.UDP; total > 0 {
+			connected[ob.Name] = total
+		}
+		if ob.UDP > 0 {
+			udpOpened[ob.Name] = ob.UDP
+		}
+	}
+
+	udpLive := s.udp.Stats()
+	udp := session.Stats{
+		Drops: session.Drops{
+			InvalidInput: summary.UDP.Drops.InvalidInput,
+			NoRoute:      summary.UDP.Drops.NoRoute,
+			SessionLimit: summary.UDP.Drops.SessionLimit,
+			QueueFull:    summary.UDP.Drops.QueueFull,
+			Budget:       summary.UDP.Drops.Budget,
+			SessionExit:  summary.UDP.Drops.SessionExit,
+		},
+		Failures: session.Failures{
+			Open:       summary.UDP.Failures.Open,
+			ReplySetup: summary.UDP.Failures.ReplySetup,
+			Send:       summary.UDP.Failures.Send,
+			Receive:    summary.UDP.Failures.Receive,
+			ReplyWrite: summary.UDP.Failures.ReplyWrite,
+		},
+		PendingBytes:   summary.UDP.PendingBytes,
+		PendingLimit:   summary.UDP.PendingLimit,
+		BudgetDropped:  summary.UDP.Drops.Budget,
+		Active:         udpLive.Active,
+		Dropped:        summary.UDP.Dropped,
+		Failed:         summary.UDP.FailuresTotal,
+		Opened:         udpOpened,
+		KernelDropped:  summary.UDP.KernelDropped,
+		CaptureDropped: summary.UDP.CaptureDropped,
+	}
 
 	driver := captureCfg.Mode
 	if driver == "" || driver == "off" {
@@ -746,44 +874,46 @@ func (s *state) Overview() (web.OverviewData, error) {
 		}
 	}
 
-	dnsOverview := web.DNSOverview{Enabled: dnsEngine != nil}
-	if dnsEngine != nil {
-		dnsStat := dnsEngine.Status()
-		dnsOverview.Queries = dnsStat.Queries
-		dnsOverview.CacheHits = dnsStat.CacheHits
-		dnsOverview.StaleHits = dnsStat.StaleHits
-		if dnsStat.CacheHits >= dnsStat.StaleHits {
-			dnsOverview.FreshHits = dnsStat.CacheHits - dnsStat.StaleHits
+	dnsOverview := web.DNSOverview{Enabled: summary.DNS.Enabled}
+	if summary.DNS.Enabled || dnsEngine != nil {
+		dnsOverview.Enabled = true
+		dnsOverview.Queries = summary.DNS.Queries
+		dnsOverview.CacheHits = summary.DNS.CacheHits
+		dnsOverview.StaleHits = summary.DNS.StaleHits
+		dnsOverview.FreshHits = summary.DNS.FreshHits
+		dnsOverview.Failures = summary.DNS.Failures
+		dnsOverview.Fallbacks = summary.DNS.Fallbacks
+		dnsOverview.UncacheableQueries = summary.DNS.UncacheableQueries
+		dnsOverview.UncacheableResponses = summary.DNS.UncacheableResponses
+		dnsOverview.NegativeNoSOA = summary.DNS.NegativeNoSOA
+		dnsOverview.SystemBypass = summary.DNS.SystemBypass
+		if dnsEngine != nil {
+			dnsOverview.Cached = dnsEngine.Status().Cached
 		}
-		dnsOverview.Failures = dnsStat.Failures
-		dnsOverview.Fallbacks = dnsStat.Fallbacks
-		dnsOverview.UncacheableQueries = dnsStat.UncacheableQueries
-		dnsOverview.UncacheableResponses = dnsStat.UncacheableResponses
-		dnsOverview.NegativeNoSOA = dnsStat.NegativeNoSOA
-		dnsOverview.SystemBypass = dnsStat.SystemBypass
-		dnsOverview.Cached = dnsStat.Cached
 		dnsOverview.MaxEntries = dnsMaxEntries
 		if dnsOverview.MaxEntries == 0 {
 			dnsOverview.MaxEntries = 4096
 		}
-		totalResolved := dnsStat.CacheHits + dnsStat.Failures
-		if dnsStat.Queries > totalResolved {
-			dnsOverview.OtherQueries = dnsStat.Queries - totalResolved
-		}
-		if dnsStat.Queries > 0 {
-			hitRate := float64(dnsStat.CacheHits) / float64(dnsStat.Queries) * 100.0
-			dnsOverview.HitRate = fmt.Sprintf("%.1f%%", hitRate)
+		dnsOverview.OtherQueries = summary.DNS.UpstreamQueries
+		if summary.DNS.Queries > 0 {
+			dnsOverview.HitRate = fmt.Sprintf("%.1f%%", summary.DNS.HitRate)
 		} else {
 			dnsOverview.HitRate = "0%"
 		}
 		dnsOverview.Latency = web.DNSLatency{
-			OverallMs:  dnsStat.Latency.OverallMs,
-			FreshMs:    dnsStat.Latency.FreshMs,
-			StaleMs:    dnsStat.Latency.StaleMs,
-			UpstreamMs: dnsStat.Latency.UpstreamMs,
-			FailureMs:  dnsStat.Latency.FailureMs,
+			OverallMs:  summary.DNS.Latency.OverallMs,
+			FreshMs:    summary.DNS.Latency.FreshMs,
+			StaleMs:    summary.DNS.Latency.StaleMs,
+			UpstreamMs: summary.DNS.Latency.UpstreamMs,
+			FailureMs:  summary.DNS.Latency.FailureMs,
 		}
-		dnsOverview.UpstreamRequests = dnsStat.UpstreamRequests
+		upReqs := make(map[string]uint64, len(summary.DNS.Upstreams))
+		for _, u := range summary.DNS.Upstreams {
+			if u.Requests > 0 {
+				upReqs[u.Name] = u.Requests
+			}
+		}
+		dnsOverview.UpstreamRequests = upReqs
 	}
 
 	return web.OverviewData{
@@ -793,11 +923,17 @@ func (s *state) Overview() (web.OverviewData, error) {
 		Generation:   generation,
 		ActiveTCP:    len(activeSnap),
 		MaxTCP:       maxTCP,
-		TCPErrors:    s.tcpStats(),
-		Connected:    connected,
-		ActiveConns:  activeConns,
-		UDPStats:     udp,
-		DNSStats:     dnsOverview,
+		TCPErrors: web.TCPErrors{
+			LimitRejected: summary.TCP.Errors.LimitRejected,
+			RoutingFailed: summary.TCP.Errors.RoutingFailed,
+			PrepareFailed: summary.TCP.Errors.PrepareFailed,
+			DialFailed:    summary.TCP.Errors.DialFailed,
+			RelayFailed:   summary.TCP.Errors.RelayFailed,
+		},
+		Connected:   connected,
+		ActiveConns: activeConns,
+		UDPStats:    udp,
+		DNSStats:    dnsOverview,
 	}, nil
 }
 
@@ -835,6 +971,176 @@ func (s *state) Errors() (web.ErrorsData, error) {
 			KernelDropped: udp.KernelDropped, CaptureDropped: udp.CaptureDropped,
 		},
 	}, nil
+}
+
+func (s *state) statsSnapshot() stats.Snapshot {
+	s.mu.Lock()
+	connected := make(map[string]uint64, len(s.connected))
+	for k, v := range s.connected {
+		connected[k] = v
+	}
+	tcpFailed := make(map[string]uint64, len(s.tcpOutboundFailed))
+	for k, v := range s.tcpOutboundFailed {
+		tcpFailed[k] = v
+	}
+	tcpRelayFailed := make(map[string]uint64, len(s.tcpOutboundRelayFailed))
+	for k, v := range s.tcpOutboundRelayFailed {
+		tcpRelayFailed[k] = v
+	}
+	dnsEngine := s.dns
+	s.mu.Unlock()
+
+	udp := s.udpStats()
+	tcpErr := s.tcpStats()
+	dnsDet := dnsEngine.DetailedStats()
+	dnsUpstreams := make(map[string]stats.DNSUpstreamCounters, len(dnsDet.Upstreams))
+	for name, u := range dnsDet.Upstreams {
+		dnsUpstreams[name] = stats.DNSUpstreamCounters{
+			Requests:       u.Requests,
+			Failures:       u.Failures,
+			LatencyCount:   u.LatencyCount,
+			LatencyTotalNs: u.LatencyTotalNs,
+		}
+	}
+
+	return stats.Snapshot{
+		TCPConnected:           connected,
+		TCPOutboundFailed:      tcpFailed,
+		TCPOutboundRelayFailed: tcpRelayFailed,
+		TCPIPv4:                s.tcpIPv4.Load(),
+		TCPIPv6:                s.tcpIPv6.Load(),
+		IPv6Attempts:           s.ipv6Attempts.Load(),
+		IPv6Fallbacks:          s.ipv6Fallbacks.Load(),
+		TCPErrors: stats.TCPErrors{
+			LimitRejected: tcpErr.LimitRejected,
+			RoutingFailed: tcpErr.RoutingFailed,
+			PrepareFailed: tcpErr.PrepareFailed,
+			DialFailed:    tcpErr.DialFailed,
+			RelayFailed:   tcpErr.RelayFailed,
+		},
+		UDPOpened:                udp.Opened,
+		UDPOutboundFailed:        udp.OpenedFailed,
+		UDPOutboundSessionFailed: udp.SessionFailed,
+		UDPIPv4:                  udp.IPv4Opened,
+		UDPIPv6:                  udp.IPv6Opened,
+		UDPDrops: stats.UDPDrops{
+			InvalidInput: udp.Drops.InvalidInput,
+			NoRoute:      udp.Drops.NoRoute,
+			SessionLimit: udp.Drops.SessionLimit,
+			QueueFull:    udp.Drops.QueueFull,
+			Budget:       udp.Drops.Budget,
+			SessionExit:  udp.Drops.SessionExit,
+		},
+		UDPFailures: stats.UDPFailures{
+			Open:       udp.Failures.Open,
+			ReplySetup: udp.Failures.ReplySetup,
+			Send:       udp.Failures.Send,
+			Receive:    udp.Failures.Receive,
+			ReplyWrite: udp.Failures.ReplyWrite,
+		},
+		KernelDropped:  udp.KernelDropped,
+		CaptureDropped: udp.CaptureDropped,
+		DNSEnabled:     dnsDet.Enabled,
+		DNS: stats.DNSCounters{
+			Queries:              dnsDet.Queries,
+			CacheHits:            dnsDet.CacheHits,
+			StaleHits:            dnsDet.StaleHits,
+			UncacheableQueries:   dnsDet.UncacheableQueries,
+			UncacheableResponses: dnsDet.UncacheableResponses,
+			NegativeNoSOA:        dnsDet.NegativeNoSOA,
+			SystemBypass:         dnsDet.SystemBypass,
+			Fallbacks:            dnsDet.Fallbacks,
+			Failures:             dnsDet.Failures,
+			FreshLatency:         stats.LatencyCounter{Count: dnsDet.FreshLatency.Count, TotalNs: dnsDet.FreshLatency.TotalNs},
+			StaleLatency:         stats.LatencyCounter{Count: dnsDet.StaleLatency.Count, TotalNs: dnsDet.StaleLatency.TotalNs},
+			UpstreamLatency:      stats.LatencyCounter{Count: dnsDet.UpstreamLatency.Count, TotalNs: dnsDet.UpstreamLatency.TotalNs},
+			FailureLatency:       stats.LatencyCounter{Count: dnsDet.FailureLatency.Count, TotalNs: dnsDet.FailureLatency.TotalNs},
+			Upstreams:            dnsUpstreams,
+		},
+	}
+}
+
+func (s *state) statsLiveContext() stats.LiveContext {
+	s.mu.Lock()
+	maxTCP := s.cfg.Network.MaxConnections
+	maxUDP := s.cfg.Network.MaxUDPSessions
+	outTypes := make(map[string]string, len(s.cfg.Outbounds))
+	for name, ob := range s.cfg.Outbounds {
+		outTypes[name] = ob.Type
+	}
+	dnsTypes := make(map[string]string, len(s.cfg.DNS.Upstreams))
+	for name, up := range s.cfg.DNS.Upstreams {
+		dnsTypes[name] = up.Type
+	}
+	s.mu.Unlock()
+
+	udp := s.udpStats()
+	return stats.LiveContext{
+		MaxTCP:           maxTCP,
+		MaxUDP:           maxUDP,
+		PendingBytes:     udp.PendingBytes,
+		PendingLimit:     udp.PendingLimit,
+		OutboundTypes:    outTypes,
+		DNSUpstreamTypes: dnsTypes,
+	}
+}
+
+func (s *state) Stats(rangeKey string) (stats.Report, error) {
+	now := time.Now()
+	snap := s.statsSnapshot()
+	live := s.statsLiveContext()
+	if s.statsStore == nil {
+		fallback := stats.NewStore(stats.Options{StartedAt: s.startedAt, RetentionDays: 1, PersistEnabled: false})
+		return fallback.Query(stats.RangeSession, now, snap, live)
+	}
+	return s.statsStore.Query(rangeKey, now, snap, live)
+}
+
+func (s *state) autoStats(ctx context.Context) {
+	if s.statsStore == nil {
+		return
+	}
+	collectTicker := time.NewTicker(10 * time.Second)
+	defer collectTicker.Stop()
+
+	var syncTicker *time.Ticker
+	var syncC <-chan time.Time
+	resetSync := func() {
+		if syncTicker != nil {
+			syncTicker.Stop()
+			syncTicker = nil
+			syncC = nil
+		}
+		s.mu.Lock()
+		persist := s.cfg.Stats.Persist
+		s.mu.Unlock()
+		if persist.IsEnabled() && persist.SyncInterval > 0 {
+			syncTicker = time.NewTicker(persist.SyncInterval)
+			syncC = syncTicker.C
+		}
+	}
+	resetSync()
+	defer func() {
+		if syncTicker != nil {
+			syncTicker.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.statsTimer:
+			resetSync()
+		case now := <-collectTicker.C:
+			s.statsStore.Collect(now, s.statsSnapshot())
+		case now := <-syncC:
+			s.statsStore.Collect(now, s.statsSnapshot())
+			if err := s.statsStore.Save(now); err != nil {
+				logging.Warnf("stats persistence: save failed: %v", err)
+			}
+		}
+	}
 }
 
 func (s *state) captureState(mode string) string {

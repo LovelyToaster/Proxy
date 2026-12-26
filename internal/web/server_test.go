@@ -12,12 +12,16 @@ import (
 	"proxy.local/m0/internal/logbuffer"
 	"proxy.local/m0/internal/logging"
 	"proxy.local/m0/internal/session"
+	"proxy.local/m0/internal/stats"
 )
 
 type mockProvider struct {
 	overview      OverviewData
 	diagnostics   ErrorsData
 	diagnosticErr error
+	statsReport   stats.Report
+	statsErr      error
+	lastRange     string
 	flushErr      error
 	reloadErr     error
 	logsBuf       *logbuffer.Buffer
@@ -25,6 +29,11 @@ type mockProvider struct {
 }
 
 func (m *mockProvider) Errors() (ErrorsData, error) { return m.diagnostics, m.diagnosticErr }
+
+func (m *mockProvider) Stats(rangeKey string) (stats.Report, error) {
+	m.lastRange = rangeKey
+	return m.statsReport, m.statsErr
+}
 
 func (m *mockProvider) Overview() (OverviewData, error) {
 	return m.overview, nil

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"proxy.local/m0/internal/stats"
 )
 
 func TestProcessSampler(t *testing.T) {
@@ -94,10 +96,22 @@ func TestNativeProcessSample(t *testing.T) {
 
 func TestDiagnosticEndpoints(t *testing.T) {
 	base := time.Now()
-	mock := &mockProvider{diagnostics: ErrorsData{
-		StartedAt: base, SampledAt: base, TCP: TCPErrors{LimitRejected: 1},
-		UDP: UDPErrors{PendingLimit: 8192},
-	}}
+	mock := &mockProvider{
+		diagnostics: ErrorsData{
+			StartedAt: base, SampledAt: base, TCP: TCPErrors{LimitRejected: 1},
+			UDP: UDPErrors{PendingLimit: 8192},
+		},
+		statsReport: stats.Report{
+			Range:         stats.Range24H,
+			StepSeconds:   3600,
+			StartedAt:     base,
+			SampledAt:     base,
+			RetentionDays: 7,
+			Summary: stats.Summary{
+				TCP: stats.TCPSummary{Connections: 12, PeakActive: 3, MaxConnections: 1024},
+			},
+		},
+	}
 	server, err := New("127.0.0.1:0", mock, base)
 	if err != nil {
 		t.Fatal(err)
@@ -118,13 +132,24 @@ func TestDiagnosticEndpoints(t *testing.T) {
 	rec = do(http.MethodGet, "/api/performance")
 	var perf PerformanceData
 	if err := json.Unmarshal(rec.Body.Bytes(), &perf); err != nil || rec.Code != 200 ||
-		!perf.StartedAt.Equal(base) || perf.HeapBytes == 0 || perf.Goroutines == 0 || len(perf.Samples) == 0 {
+		!perf.StartedAt.Equal(base) || perf.HeapBytes == 0 || perf.Goroutines == 0 || len(perf.Samples) == 0 || perf.Samples[0].HeapBytes == 0 {
 		t.Fatalf("performance data: %s (%v)", rec.Body, err)
 	}
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("performance response can be cached")
 	}
-	for _, path := range []string{"/api/performance", "/api/errors"} {
+	rec = do(http.MethodGet, "/api/stats?range=7d")
+	var rep stats.Report
+	if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil || rec.Code != 200 || mock.lastRange != stats.Range7D || rep.Summary.TCP.Connections != 12 {
+		t.Fatalf("stats data: code=%d range=%q body=%s (%v)", rec.Code, mock.lastRange, rec.Body, err)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("stats response can be cached")
+	}
+	if rec := do(http.MethodGet, "/api/stats?range=invalid"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid stats range status=%d want 400", rec.Code)
+	}
+	for _, path := range []string{"/api/performance", "/api/errors", "/api/stats"} {
 		if rec := do(http.MethodPost, path); rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s accepted POST: %d", path, rec.Code)
 		}
@@ -132,5 +157,9 @@ func TestDiagnosticEndpoints(t *testing.T) {
 	mock.diagnosticErr = errors.New("unavailable")
 	if rec := do(http.MethodGet, "/api/errors"); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("errors response: %d", rec.Code)
+	}
+	mock.statsErr = errors.New("stats unavailable")
+	if rec := do(http.MethodGet, "/api/stats"); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("stats error response: %d", rec.Code)
 	}
 }

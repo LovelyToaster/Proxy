@@ -16,6 +16,7 @@ type PerformanceSample struct {
 	SampledAt  time.Time `json:"sampled_at"`
 	CPUPercent *float64  `json:"cpu_percent"`
 	RSSBytes   *uint64   `json:"rss_bytes"`
+	HeapBytes  uint64    `json:"heap_bytes"`
 }
 
 type PerformanceData struct {
@@ -106,7 +107,7 @@ func (s *processSampler) sample(now time.Time) PerformanceData {
 		}
 	}
 	s.last, s.lastCPU = data, cpu
-	s.appendHistoryLocked(PerformanceSample{SampledAt: now, CPUPercent: data.CPUPercent, RSSBytes: data.RSSBytes})
+	s.appendHistoryLocked(PerformanceSample{SampledAt: now, CPUPercent: data.CPUPercent, RSSBytes: data.RSSBytes, HeapBytes: data.HeapBytes})
 	return s.withHistoryLocked(data)
 }
 

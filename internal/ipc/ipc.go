@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -84,5 +85,5 @@ func Call(ctx context.Context, directory, command string) (json.RawMessage, erro
 }
 
 func ReadOnly(command string) bool {
-	return command == "status" || command == "dns-status" || command == "geo-status"
+	return command == "status" || command == "dns-status" || command == "geo-status" || strings.HasPrefix(command, "stats:")
 }

@@ -64,6 +64,10 @@ type Stats struct {
 	Dropped        uint64            `json:"dropped"`
 	Failed         uint64            `json:"failed"`
 	Opened         map[string]uint64 `json:"opened"`
+	OpenedFailed   map[string]uint64 `json:"opened_failed,omitempty"`
+	SessionFailed  map[string]uint64 `json:"session_failed,omitempty"`
+	IPv4Opened     uint64            `json:"ipv4_opened,omitempty"`
+	IPv6Opened     uint64            `json:"ipv6_opened,omitempty"`
 	KernelDropped  *uint64           `json:"kernel_dropped,omitempty"`
 	CaptureDropped *uint64           `json:"capture_dropped,omitempty"`
 }
@@ -73,10 +77,15 @@ type UDP struct {
 	cancel            context.CancelFunc
 	resolve           func(netip.AddrPort) (Route, error)
 	newLookup         func() RouteLookup
+	onActive          func(int)
 	mu                sync.Mutex
 	sessions          map[flow]*association
 	directSessions    map[directKey]*association
 	opened            map[string]uint64
+	openedFailed      map[string]uint64
+	sessionFailed     map[string]uint64
+	ipv4Opened        atomic.Uint64
+	ipv6Opened        atomic.Uint64
 	pendingBytes      atomic.Int64
 	invalidInput      atomic.Uint64
 	noRoute           atomic.Uint64
@@ -158,6 +167,25 @@ func NewUDP(resolve func(netip.AddrPort) (Route, error)) *UDP {
 		sessions:       make(map[flow]*association),
 		directSessions: make(map[directKey]*association),
 		opened:         make(map[string]uint64),
+		openedFailed:   make(map[string]uint64),
+		sessionFailed:  make(map[string]uint64),
+	}
+}
+
+// SetActiveObserver registers an optional lock-free observer called when active UDP session count changes.
+func (m *UDP) SetActiveObserver(fn func(int)) {
+	m.mu.Lock()
+	m.onActive = fn
+	active := len(m.sessions) + len(m.directSessions)
+	m.mu.Unlock()
+	if fn != nil {
+		fn(active)
+	}
+}
+
+func (m *UDP) notifyActiveLocked() {
+	if m.onActive != nil {
+		m.onActive(len(m.sessions) + len(m.directSessions))
 	}
 }
 
@@ -223,6 +251,14 @@ func (m *UDP) Stats() Stats {
 	for name, n := range m.opened {
 		opened[name] = n
 	}
+	openedFailed := make(map[string]uint64, len(m.openedFailed))
+	for name, n := range m.openedFailed {
+		openedFailed[name] = n
+	}
+	sessionFailed := make(map[string]uint64, len(m.sessionFailed))
+	for name, n := range m.sessionFailed {
+		sessionFailed[name] = n
+	}
 	drops := Drops{
 		InvalidInput: m.invalidInput.Load(), NoRoute: m.noRoute.Load(), SessionLimit: m.sessionLimit.Load(),
 		QueueFull: m.queueFull.Load(), Budget: m.budgetDropped.Load(), SessionExit: m.sessionExit.Load(),
@@ -233,7 +269,8 @@ func (m *UDP) Stats() Stats {
 		PendingBytes: m.pendingBytes.Load(), PendingLimit: maxPendingBytes,
 		BudgetDropped: drops.Budget, Active: len(m.sessions) + len(m.directSessions),
 		Dropped: drops.InvalidInput + drops.NoRoute + drops.SessionLimit + drops.QueueFull + drops.Budget + drops.SessionExit,
-		Failed:  m.failed.Load(), Opened: opened,
+		Failed:  m.failed.Load(), Opened: opened, OpenedFailed: openedFailed, SessionFailed: sessionFailed,
+		IPv4Opened: m.ipv4Opened.Load(), IPv6Opened: m.ipv6Opened.Load(),
 	}
 }
 
@@ -275,7 +312,9 @@ func (m *UDP) submitOwnedWithLookup(lookup RouteLookup, listener *capture.Packet
 	if err != nil {
 		pkt.Release()
 		m.failed.Add(1)
-		m.recordFailure(&m.replySetupFailure, err)
+		if m.recordFailure(&m.replySetupFailure, err) {
+			m.openedFailed[route.Name]++
+		}
 		return
 	}
 	if selected == nil {
@@ -308,6 +347,7 @@ func (m *UDP) selectSessionLocked(listener *capture.PacketListener, peer, target
 				return nil, err
 			}
 			m.directSessions[k] = a
+			m.notifyActiveLocked()
 			// Only the new worker needs a heap-backed copy of the route.
 			initial := *route
 			m.workers.Go(func() { m.runDirect(k, a, initial) })
@@ -322,6 +362,7 @@ func (m *UDP) selectSessionLocked(listener *capture.PacketListener, peer, target
 			return nil, err
 		}
 		m.sessions[k] = a
+		m.notifyActiveLocked()
 		initial := *route
 		m.workers.Go(func() { m.run(k, a, initial) })
 	}
@@ -355,7 +396,9 @@ func (m *UDP) submitWithLookup(lookup RouteLookup, listener *capture.PacketListe
 	selected, err := m.selectSessionLocked(listener, peer, target, route)
 	if err != nil {
 		m.failed.Add(1)
-		m.recordFailure(&m.replySetupFailure, err)
+		if m.recordFailure(&m.replySetupFailure, err) {
+			m.openedFailed[route.Name]++
+		}
 		return
 	}
 	if selected == nil {
@@ -383,6 +426,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		delete(m.directSessions, key)
+		m.notifyActiveLocked()
 		close(session.packets)
 		for pending := range session.packets {
 			m.release(pending)
@@ -393,12 +437,30 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 	if err != nil {
 		m.failed.Add(1)
 		m.recordFailure(&m.openFailure, err)
+		if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+			m.mu.Lock()
+			m.openedFailed[route.Name]++
+			m.mu.Unlock()
+		}
 		return
 	}
 	defer conn.Close()
 	m.mu.Lock()
 	m.opened[route.Name]++
 	m.mu.Unlock()
+	if key.v6 {
+		m.ipv6Opened.Add(1)
+	} else {
+		m.ipv4Opened.Add(1)
+	}
+	var sessionFailedOnce atomic.Bool
+	markSessionFailed := func() {
+		if sessionFailedOnce.CompareAndSwap(false, true) {
+			m.mu.Lock()
+			m.sessionFailed[route.Name]++
+			m.mu.Unlock()
+		}
+	}
 
 	activity := monotime.NewIdleDeadline(route.Network.UDPTimeout)
 	touch := func() {
@@ -430,7 +492,9 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 			if err != nil {
 				var timeout net.Error
 				if !errors.As(err, &timeout) || !timeout.Timeout() {
-					m.recordFailure(&m.receiveFailure, err)
+					if m.recordFailure(&m.receiveFailure, err) {
+						markSessionFailed()
+					}
 				}
 				return
 			}
@@ -439,7 +503,9 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 				closeLast()
 				reply, err := key.listener.UDPReply(session.udpFlow, key.peer, remote)
 				if err != nil {
-					m.recordFailure(&m.replySetupFailure, err)
+					if m.recordFailure(&m.replySetupFailure, err) {
+						markSessionFailed()
+					}
 					if errors.Is(err, net.ErrClosed) {
 						return
 					}
@@ -449,7 +515,9 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 				lastReply = reply
 			}
 			if err := lastReply.Write(payload[:n]); err != nil {
-				m.recordFailure(&m.replyWriteFailure, err)
+				if m.recordFailure(&m.replyWriteFailure, err) {
+					markSessionFailed()
+				}
 				closeLast()
 				if errors.Is(err, net.ErrClosed) {
 					return
@@ -472,7 +540,9 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
-				m.recordFailure(&m.sendFailure, err)
+				if m.recordFailure(&m.sendFailure, err) {
+					markSessionFailed()
+				}
 				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
 				}
@@ -490,6 +560,7 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		delete(m.sessions, key)
+		m.notifyActiveLocked()
 		close(session.packets)
 		for pending := range session.packets {
 			m.release(pending)
@@ -500,19 +571,41 @@ func (m *UDP) run(key flow, session *association, route Route) {
 	if err != nil {
 		m.failed.Add(1)
 		m.recordFailure(&m.openFailure, err)
+		if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+			m.mu.Lock()
+			m.openedFailed[route.Name]++
+			m.mu.Unlock()
+		}
 		return
 	}
 	defer conn.Close()
 	reply, err := key.listener.UDPReply(session.udpFlow, key.peer, key.target)
 	if err != nil {
 		m.failed.Add(1)
-		m.recordFailure(&m.replySetupFailure, err)
+		if m.recordFailure(&m.replySetupFailure, err) {
+			m.mu.Lock()
+			m.openedFailed[route.Name]++
+			m.mu.Unlock()
+		}
 		return
 	}
 	defer reply.Close()
 	m.mu.Lock()
 	m.opened[route.Name]++
 	m.mu.Unlock()
+	if key.target.Addr().Unmap().Is6() {
+		m.ipv6Opened.Add(1)
+	} else {
+		m.ipv4Opened.Add(1)
+	}
+	var sessionFailedOnce atomic.Bool
+	markSessionFailed := func() {
+		if sessionFailedOnce.CompareAndSwap(false, true) {
+			m.mu.Lock()
+			m.sessionFailed[route.Name]++
+			m.mu.Unlock()
+		}
+	}
 
 	activity := monotime.NewIdleDeadline(route.Network.UDPTimeout)
 	touch := func() {
@@ -534,12 +627,16 @@ func (m *UDP) run(key flow, session *association, route Route) {
 			if err != nil {
 				var timeout net.Error
 				if !errors.As(err, &timeout) || !timeout.Timeout() {
-					m.recordFailure(&m.receiveFailure, err)
+					if m.recordFailure(&m.receiveFailure, err) {
+						markSessionFailed()
+					}
 				}
 				return
 			}
 			if err := reply.Write(payload[:n]); err != nil {
-				m.recordFailure(&m.replyWriteFailure, err)
+				if m.recordFailure(&m.replyWriteFailure, err) {
+					markSessionFailed()
+				}
 				return
 			}
 			touch()
@@ -568,7 +665,9 @@ func (m *UDP) run(key flow, session *association, route Route) {
 			m.release(packet)
 			if err != nil {
 				m.failed.Add(1)
-				m.recordFailure(&m.sendFailure, err)
+				if m.recordFailure(&m.sendFailure, err) {
+					markSessionFailed()
+				}
 				return
 			}
 			touch()
@@ -576,8 +675,10 @@ func (m *UDP) run(key flow, session *association, route Route) {
 	}
 }
 
-func (m *UDP) recordFailure(counter *atomic.Uint64, err error) {
+func (m *UDP) recordFailure(counter *atomic.Uint64, err error) bool {
 	if m.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 		counter.Add(1)
+		return true
 	}
+	return false
 }

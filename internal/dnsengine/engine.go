@@ -64,8 +64,48 @@ type Engine struct {
 	latencyFailure       latencyCounter
 	packets              sync.WaitGroup
 	upstreamRequests     sync.Map
+	upstreamStats        sync.Map
 	missLog              monotime.Activity
 	refreshLog           monotime.Activity
+}
+
+type upstreamCounter struct {
+	requests atomic.Uint64
+	failures atomic.Uint64
+	latency  latencyCounter
+}
+
+// LatencySnapshot holds raw count and nanosecond totals for lossless aggregation.
+type LatencySnapshot struct {
+	Count   uint64
+	TotalNs uint64
+}
+
+// UpstreamMetrics holds raw monotonic counters for a single DNS upstream.
+type UpstreamMetrics struct {
+	Requests       uint64
+	Failures       uint64
+	LatencyCount   uint64
+	LatencyTotalNs uint64
+}
+
+// DetailedStats exposes monotonic raw DNS counters for time-series aggregation.
+type DetailedStats struct {
+	Enabled              bool
+	Queries              uint64
+	CacheHits            uint64
+	StaleHits            uint64
+	UncacheableQueries   uint64
+	UncacheableResponses uint64
+	NegativeNoSOA        uint64
+	SystemBypass         uint64
+	Fallbacks            uint64
+	Failures             uint64
+	FreshLatency         LatencySnapshot
+	StaleLatency         LatencySnapshot
+	UpstreamLatency      LatencySnapshot
+	FailureLatency       LatencySnapshot
+	Upstreams            map[string]UpstreamMetrics
 }
 
 type queryOutcome uint8
@@ -313,6 +353,45 @@ func (e *Engine) Status() Status {
 	}
 }
 
+func (e *Engine) DetailedStats() DetailedStats {
+	if e == nil {
+		return DetailedStats{}
+	}
+	freshCnt, freshNs := e.latencyFresh.snapshot()
+	staleCnt, staleNs := e.latencyStale.snapshot()
+	upCnt, upNs := e.latencyUpstream.snapshot()
+	failCnt, failNs := e.latencyFailure.snapshot()
+	upstreams := make(map[string]UpstreamMetrics)
+	e.upstreamStats.Range(func(key, value any) bool {
+		c := value.(*upstreamCounter)
+		cnt, ns := c.latency.snapshot()
+		upstreams[key.(string)] = UpstreamMetrics{
+			Requests:       c.requests.Load(),
+			Failures:       c.failures.Load(),
+			LatencyCount:   cnt,
+			LatencyTotalNs: ns,
+		}
+		return true
+	})
+	return DetailedStats{
+		Enabled:              true,
+		Queries:              e.queries.Load(),
+		CacheHits:            e.hits.Load(),
+		StaleHits:            e.staleHits.Load(),
+		UncacheableQueries:   e.uncacheableQueries.Load(),
+		UncacheableResponses: e.uncacheableResponses.Load(),
+		NegativeNoSOA:        e.negativeNoSOA.Load(),
+		SystemBypass:         e.systemBypass.Load(),
+		Fallbacks:            e.fallbacks.Load(),
+		Failures:             e.failed.Load(),
+		FreshLatency:         LatencySnapshot{Count: freshCnt, TotalNs: freshNs},
+		StaleLatency:         LatencySnapshot{Count: staleCnt, TotalNs: staleNs},
+		UpstreamLatency:      LatencySnapshot{Count: upCnt, TotalNs: upNs},
+		FailureLatency:       LatencySnapshot{Count: failCnt, TotalNs: failNs},
+		Upstreams:            upstreams,
+	}
+}
+
 func (e *Engine) Flush() error {
 	if e == nil {
 		return errors.New("DNS is disabled")
@@ -485,13 +564,17 @@ func (e *Engine) recordPutReject(reason putRejectReason) {
 }
 
 func (e *Engine) exchangeWithFallback(policy string, up upstream.Upstream, fallbackName string, fallUp upstream.Upstream, query *dns.Msg) (*dns.Msg, bool, error) {
-	e.countUpstream(policy)
+	start := time.Now()
 	response, err := exchange(up, query)
-	fallback := fallbackName != "" && fallbackName != policy && fallUp != nil && (err != nil || response.Rcode == dns.RcodeServerFailure)
+	failed := err != nil || response.Rcode == dns.RcodeServerFailure
+	e.recordUpstream(policy, time.Since(start), failed)
+	fallback := fallbackName != "" && fallbackName != policy && fallUp != nil && failed
 	if fallback {
 		e.fallbacks.Add(1)
-		e.countUpstream(fallbackName)
+		fStart := time.Now()
 		response, err = exchange(fallUp, query)
+		fFailed := err != nil || response.Rcode == dns.RcodeServerFailure
+		e.recordUpstream(fallbackName, time.Since(fStart), fFailed)
 	}
 	return response, fallback, err
 }
@@ -692,6 +775,20 @@ func (e *Engine) logRefreshFailure(reason string) {
 	if logging.Default.Enabled(context.Background(), slog.LevelDebug) && e.refreshLog.Touch(monotime.Tick(time.Now()), time.Second) {
 		logging.Debugf("DNS 后台刷新未更新缓存 reason=%s", reason)
 	}
+}
+
+func (e *Engine) recordUpstream(name string, d time.Duration, failed bool) {
+	e.countUpstream(name)
+	entry, ok := e.upstreamStats.Load(name)
+	if !ok {
+		entry, _ = e.upstreamStats.LoadOrStore(name, &upstreamCounter{})
+	}
+	c := entry.(*upstreamCounter)
+	c.requests.Add(1)
+	if failed {
+		c.failures.Add(1)
+	}
+	c.latency.record(d)
 }
 
 func (e *Engine) countUpstream(name string) {

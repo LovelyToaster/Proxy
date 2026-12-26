@@ -37,6 +37,12 @@ func restartField(old, next config.Config) restartRequired {
 		return "dns.enabled"
 	case !reflect.DeepEqual(old.DNS.Listen, next.DNS.Listen):
 		return "dns.listen"
+	case old.Stats.IsEnabled() != next.Stats.IsEnabled():
+		return "stats.enabled"
+	case old.Stats.IsEnabled() && old.Stats.Persist.IsEnabled() != next.Stats.Persist.IsEnabled():
+		return "stats.persist.enabled"
+	case old.Stats.IsEnabled() && old.Stats.Persist.IsEnabled() && old.Stats.Persist.File != next.Stats.Persist.File:
+		return "stats.persist.file"
 	case capture.ValidateUpstreamReload(next.Capture, old.Outbounds, next.Outbounds) != nil:
 		return "outbounds（上游地址与防回环规则）"
 	}
@@ -119,6 +125,8 @@ func (s *state) publish(cfg config.Config, routes *routing.Table, dns *dnsengine
 	s.mu.Lock()
 	old := s.routes
 	intervalChanged := s.cfg.Geo.Interval != cfg.Geo.Interval
+	statsPolicyChanged := s.cfg.Stats.Persist.RetentionDays != cfg.Stats.Persist.RetentionDays ||
+		s.cfg.Stats.Persist.SyncInterval != cfg.Stats.Persist.SyncInterval
 	s.cfg, s.routes, s.geo = cfg, routes, manifest
 	s.generation++
 	generation := s.generation
@@ -127,6 +135,13 @@ func (s *state) publish(cfg config.Config, routes *routing.Table, dns *dnsengine
 	if intervalChanged {
 		select {
 		case s.geoTimer <- struct{}{}:
+		default:
+		}
+	}
+	if statsPolicyChanged && s.statsStore != nil {
+		s.statsStore.UpdatePolicy(cfg.Stats.Persist.RetentionDays, cfg.Stats.Persist.SyncInterval, time.Now())
+		select {
+		case s.statsTimer <- struct{}{}:
 		default:
 		}
 	}

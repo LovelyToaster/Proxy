@@ -24,6 +24,7 @@ import (
 	"proxy.local/m0/internal/ipc"
 	"proxy.local/m0/internal/logbuffer"
 	"proxy.local/m0/internal/servicehost"
+	"proxy.local/m0/internal/stats"
 	"proxy.local/m0/internal/updater"
 	"proxy.local/m0/internal/windivert"
 )
@@ -217,6 +218,39 @@ func Run(args []string, out io.Writer) error {
 			}
 		}
 		root.AddCommand(request("status", "status"), request("reload", "reload"), stop)
+		var statsRange string
+		var statsJSON bool
+		statsCmd := &cobra.Command{
+			Use:   "stats",
+			Short: "Show rolling historical and runtime statistics",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				normalized, err := stats.ParseRange(statsRange)
+				if err != nil {
+					return err
+				}
+				path, err := filepath.Abs(directory)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+				defer cancel()
+				result, err := ipc.Call(ctx, path, "stats:"+normalized)
+				if err != nil {
+					return err
+				}
+				if statsJSON {
+					fmt.Fprintln(cmd.OutOrStdout(), string(result))
+					return nil
+				}
+				encoder := json.NewEncoder(cmd.OutOrStdout())
+				encoder.SetIndent("", "  ")
+				return encoder.Encode(result)
+			},
+		}
+		statsCmd.Flags().StringVar(&statsRange, "range", stats.Range24H, "statistics range: 1h, 24h, 7d, or session")
+		statsCmd.Flags().BoolVar(&statsJSON, "json", false, "emit compact JSON")
+		root.AddCommand(statsCmd)
 		webCmd := &cobra.Command{
 			Use:   "web",
 			Short: "Display the web dashboard address",
