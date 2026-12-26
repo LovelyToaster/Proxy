@@ -484,6 +484,7 @@ func TestSOCKS5UDPSessionInPlaceAndFallback(t *testing.T) {
 				in := make(chan msg, 16)
 				out := make(chan []byte, 16)
 				peer := netip.MustParseAddrPort("127.0.0.1:47000")
+				var acquired, released atomic.Int32
 				listener := &capture.PacketListener{
 					Transparent: true,
 					Reply: func(_, _ netip.AddrPort) (capture.Reply, error) {
@@ -497,6 +498,16 @@ func TestSOCKS5UDPSessionInPlaceAndFallback(t *testing.T) {
 					},
 				}
 				if ownedMode {
+					listener.AcquireUDP = func(netip.AddrPort) (*capture.UDPFlow, error) {
+						acquired.Add(1)
+						return &capture.UDPFlow{
+							Context: t.Context(), Release: func() { released.Add(1) },
+							Send: func(_ netip.AddrPort, p []byte) error {
+								out <- append([]byte(nil), p...)
+								return nil
+							},
+						}, nil
+					}
 					listener.ReadOwnedPacket = func() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error) {
 						m, ok := <-in
 						if !ok {
@@ -550,6 +561,9 @@ func TestSOCKS5UDPSessionInPlaceAndFallback(t *testing.T) {
 				close(in)
 				<-done
 				mgr.Close()
+				if ownedMode && (acquired.Load() != 1 || released.Load() != 1) {
+					t.Fatalf("SOCKS5 association acquired %d tokens and released %d", acquired.Load(), released.Load())
+				}
 				if st := mgr.Stats(); st.PendingBytes != 0 || st.Failed != 0 || st.Dropped != 0 {
 					t.Fatalf("unexpected SOCKS5 session stats: %+v", st)
 				}

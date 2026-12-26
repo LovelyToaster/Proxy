@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -21,6 +22,7 @@ type windowsBackend interface {
 	PacketStats() map[string]any
 	UDPDrops() (uint64, error)
 	ReadPacket([]byte) (int, netip.AddrPort, netip.AddrPort, error)
+	AcquireUDP(netip.AddrPort) (context.Context, func(), error)
 	ReplyPacketFrom(netip.AddrPort, netip.AddrPort, []byte) error
 }
 
@@ -156,6 +158,23 @@ func (g *Guard) acquireTCP(conn *net.TCPConn) (TCPFlow, error) {
 	}
 	target, source, release, err := backend.AcquireTCP(conn)
 	return TCPFlow{Target: target, Source: source, Release: release}, err
+}
+
+func (g *Guard) acquireUDP(peer netip.AddrPort) (*UDPFlow, error) {
+	backend, _ := g.snapshot()
+	if backend == nil {
+		return nil, net.ErrClosed
+	}
+	ctx, release, err := backend.AcquireUDP(peer)
+	if err != nil {
+		return nil, err
+	}
+	return &UDPFlow{
+		Context: ctx, Release: release,
+		Send: func(target netip.AddrPort, payload []byte) error {
+			return backend.ReplyPacketFrom(peer, target, payload)
+		},
+	}, nil
 }
 
 func (g *Guard) udpDrops() (uint64, error) {

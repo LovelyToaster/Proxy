@@ -400,8 +400,17 @@ func (s *state) interceptDNS(listener *capture.PacketListener) func([]byte, neti
 		if target.Port() != 53 {
 			return false
 		}
+		flow, err := listener.BindUDP(peer)
+		if err != nil {
+			logging.Warnf("DNS hijack flow for %s -> %s unavailable: %v", peer, target, err)
+			return true
+		}
+		var release func()
+		if flow != nil {
+			release = flow.Release
+		}
 		s.dns.SubmitPacket(packet, func(answer []byte) error {
-			reply, err := listener.Reply(peer, target)
+			reply, err := listener.UDPReply(flow, peer, target)
 			if err != nil {
 				logging.Warnf("DNS hijack reply socket for %s -> %s failed: %v", peer, target, err)
 				return err
@@ -412,7 +421,7 @@ func (s *state) interceptDNS(listener *capture.PacketListener) func([]byte, neti
 				return err
 			}
 			return nil
-		})
+		}, release)
 		return true
 	}
 }

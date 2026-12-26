@@ -1,6 +1,7 @@
 package windivert
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -74,6 +75,7 @@ type udpFlow struct {
 	address    [10]uint64
 	seen       time.Time
 	external   bool
+	holders    int
 }
 type datagram struct {
 	buf          packetbuf.Buffer
@@ -104,6 +106,8 @@ type Capture struct {
 	inboundDNSDone     chan struct{}
 	producersWG        sync.WaitGroup
 	stop, reaped       chan struct{}
+	udpContext         context.Context
+	cancelUDP          context.CancelFunc
 	closing            atomic.Bool
 	drops              atomic.Uint64
 	once               sync.Once
@@ -225,6 +229,7 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 		udp: make(map[netip.AddrPort]*udpFlow), tokens: make(map[uint64]*udpFlow), packets: make(chan datagram, 512),
 		done: make(chan struct{}), replyDone: make(chan struct{}), stop: make(chan struct{}), reaped: make(chan struct{})}
 	g.exclusions, g.flowLimit = exclusions, limit
+	g.udpContext, g.cancelUDP = context.WithCancel(context.Background())
 	g.upstreamCandidates = bypass
 	if len(owners) > 0 {
 		g.upstreamPIDs.Store(&owners)
@@ -269,6 +274,7 @@ func (g *Capture) setErr(err error) {
 func (g *Capture) Close() error {
 	g.once.Do(func() {
 		g.closing.Store(true)
+		g.cancelUDP()
 		close(g.stop)
 		g.lib.shutdown.Call(g.handle, 1)
 		g.lib.shutdown.Call(g.replyHandle, 1)
@@ -788,6 +794,44 @@ func tokenPeer(cookie uint64) netip.AddrPort {
 	return netip.AddrPortFrom(netip.AddrFrom16(addr), 1)
 }
 
+func (g *Capture) udpFlowLocked(peer netip.AddrPort) (*udpFlow, error) {
+	if g.closing.Load() {
+		return nil, net.ErrClosed
+	}
+	if !peer.Addr().Is6() {
+		return nil, errors.New("invalid UDP flow token")
+	}
+	addr := peer.Addr().As16()
+	cookie := binary.BigEndian.Uint64(addr[8:])
+	if peer != tokenPeer(cookie) {
+		return nil, errors.New("invalid UDP flow token")
+	}
+	flow := g.tokens[cookie]
+	if flow == nil {
+		return nil, errors.New("expired UDP flow token")
+	}
+	return flow, nil
+}
+
+func (g *Capture) AcquireUDP(peer netip.AddrPort) (context.Context, func(), error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	flow, err := g.udpFlowLocked(peer)
+	if err != nil {
+		return nil, nil, err
+	}
+	flow.holders++
+	released := false
+	return g.udpContext, func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if !released {
+			flow.holders--
+			released = true
+		}
+	}, nil
+}
+
 func (g *Capture) queueUDP(p packet, address [10]uint64, external bool) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -849,16 +893,11 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 	if len(payload) > 65507 {
 		return errors.New("UDP response too large")
 	}
-	if !peer.Addr().Is6() {
-		return errors.New("invalid UDP flow token")
-	}
-	addr := peer.Addr().As16()
-	cookie := binary.BigEndian.Uint64(addr[8:])
 	g.mu.Lock()
-	flow := g.tokens[cookie]
-	if flow == nil {
+	flow, err := g.udpFlowLocked(peer)
+	if err != nil {
 		g.mu.Unlock()
-		return errors.New("expired UDP flow token")
+		return err
 	}
 	tpl := flow.template
 	address, source := returnAddress(flow.address), flow.source
@@ -941,7 +980,7 @@ func (g *Capture) reapFlows(now time.Time) {
 		}
 	}
 	for key, flow := range g.udp {
-		if now.Sub(flow.seen) > time.Minute {
+		if flow.holders == 0 && now.Sub(flow.seen) > time.Minute {
 			delete(g.udp, key)
 			delete(g.tokens, flow.cookie)
 		}

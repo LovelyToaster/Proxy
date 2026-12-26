@@ -32,19 +32,25 @@ func (e *Engine) HandleStream(conn net.Conn) {
 }
 
 // SubmitPacket applies backpressure before copying or starting a worker.
-func (e *Engine) SubmitPacket(packet []byte, send func([]byte) error) {
+// It releases the caller's optional reply lease on every completion path.
+func (e *Engine) SubmitPacket(packet []byte, send func([]byte) error, release func()) {
 	start := time.Now()
 	e.queries.Add(1)
-	if len(packet) > 4096 {
+	reject := func() {
 		e.failed.Add(1)
 		e.recordLatency(outcomeFailure, time.Since(start))
+		if release != nil {
+			release()
+		}
+	}
+	if len(packet) > 4096 {
+		reject()
 		return
 	}
 	select {
 	case e.workers <- struct{}{}:
 	default:
-		e.failed.Add(1)
-		e.recordLatency(outcomeFailure, time.Since(start))
+		reject()
 		return
 	}
 	bufPtr := dnsPacketPool.Get().(*[]byte)
@@ -52,6 +58,9 @@ func (e *Engine) SubmitPacket(packet []byte, send func([]byte) error) {
 	wire := (*bufPtr)[:n]
 	e.packets.Go(func() {
 		defer func() { <-e.workers }()
+		if release != nil {
+			defer release()
+		}
 		q := new(dns.Msg)
 		err := q.Unpack(wire)
 		dnsPacketPool.Put(bufPtr)

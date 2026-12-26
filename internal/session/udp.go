@@ -122,6 +122,31 @@ type association struct {
 	packets    chan udpPacket
 	outbound   string
 	generation uint64
+	udpFlow    *capture.UDPFlow
+}
+
+func newAssociation(listener *capture.PacketListener, peer netip.AddrPort, route *Route) (*association, error) {
+	flow, err := listener.BindUDP(peer)
+	if err != nil {
+		return nil, err
+	}
+	return &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation, udpFlow: flow}, nil
+}
+
+func (a *association) context(parent context.Context) (context.Context, func()) {
+	if a.udpFlow == nil {
+		return parent, func() {}
+	}
+	ctx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(a.udpFlow.Context, cancel)
+	if a.udpFlow.Context.Err() != nil {
+		cancel()
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+		a.udpFlow.Release()
+	}
 }
 
 func NewUDP(resolve func(netip.AddrPort) (Route, error)) *UDP {
@@ -246,7 +271,13 @@ func (m *UDP) submitOwnedWithLookup(lookup RouteLookup, listener *capture.Packet
 		m.budgetDropped.Add(1)
 		return
 	}
-	selected := m.selectSessionLocked(listener, peer, target, route)
+	selected, err := m.selectSessionLocked(listener, peer, target, route)
+	if err != nil {
+		pkt.Release()
+		m.failed.Add(1)
+		m.recordFailure(&m.replySetupFailure, err)
+		return
+	}
 	if selected == nil {
 		pkt.Release()
 		m.sessionLimit.Add(1)
@@ -266,28 +297,35 @@ func (m *UDP) submitOwnedWithLookup(lookup RouteLookup, listener *capture.Packet
 	packets <- udpPacket{buf: pkt, target: target}
 }
 
-func (m *UDP) selectSessionLocked(listener *capture.PacketListener, peer, target netip.AddrPort, route *Route) *association {
+func (m *UDP) selectSessionLocked(listener *capture.PacketListener, peer, target netip.AddrPort, route *Route) (*association, error) {
+	var err error
 	if route.Outbound.Type == "direct" {
 		k := directKey{listener: listener, peer: peer, outbound: route.Name, v6: target.Addr().Is6()}
 		a := m.directSessions[k]
 		if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-			a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
+			a, err = newAssociation(listener, peer, route)
+			if err != nil {
+				return nil, err
+			}
 			m.directSessions[k] = a
 			// Only the new worker needs a heap-backed copy of the route.
 			initial := *route
 			m.workers.Go(func() { m.runDirect(k, a, initial) })
 		}
-		return a
+		return a, nil
 	}
 	k := flow{listener: listener, peer: peer, target: target}
 	a := m.sessions[k]
 	if a == nil && len(m.sessions)+len(m.directSessions) < route.Network.MaxUDPSessions {
-		a = &association{packets: make(chan udpPacket, queueSize), outbound: route.Name, generation: route.Generation}
+		a, err = newAssociation(listener, peer, route)
+		if err != nil {
+			return nil, err
+		}
 		m.sessions[k] = a
 		initial := *route
 		m.workers.Go(func() { m.run(k, a, initial) })
 	}
-	return a
+	return a, nil
 }
 
 func (m *UDP) submitWithLookup(lookup RouteLookup, listener *capture.PacketListener, peer, target netip.AddrPort, payload []byte) {
@@ -314,7 +352,12 @@ func (m *UDP) submitWithLookup(lookup RouteLookup, listener *capture.PacketListe
 		m.budgetDropped.Add(1)
 		return
 	}
-	selected := m.selectSessionLocked(listener, peer, target, route)
+	selected, err := m.selectSessionLocked(listener, peer, target, route)
+	if err != nil {
+		m.failed.Add(1)
+		m.recordFailure(&m.replySetupFailure, err)
+		return
+	}
 	if selected == nil {
 		m.sessionLimit.Add(1)
 		return
@@ -334,6 +377,8 @@ func (m *UDP) submitWithLookup(lookup RouteLookup, listener *capture.PacketListe
 }
 
 func (m *UDP) runDirect(key directKey, session *association, route Route) {
+	ctx, release := session.context(m.ctx)
+	defer release()
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -344,7 +389,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 			m.sessionExit.Add(1)
 		}
 	}()
-	conn, err := outbound.ListenDirectUDP(m.ctx, route.Dialer, key.v6)
+	conn, err := outbound.ListenDirectUDP(ctx, route.Dialer, key.v6)
 	if err != nil {
 		m.failed.Add(1)
 		m.recordFailure(&m.openFailure, err)
@@ -369,7 +414,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 		}
 	}
 	touch()
-	stop := context.AfterFunc(m.ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	received := make(chan struct{})
 	go func() {
@@ -399,7 +444,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 			remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 			if remote != lastRemote || lastReply.Write == nil {
 				closeLast()
-				reply, err := key.listener.Reply(key.peer, remote)
+				reply, err := key.listener.UDPReply(session.udpFlow, key.peer, remote)
 				if err != nil {
 					m.recordFailure(&m.replySetupFailure, err)
 					if errors.Is(err, net.ErrClosed) {
@@ -425,7 +470,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-received:
 			return
@@ -435,7 +480,7 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 			if err != nil {
 				m.failed.Add(1)
 				m.recordFailure(&m.sendFailure, err)
-				if m.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
 				}
 				continue
@@ -446,6 +491,8 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 }
 
 func (m *UDP) run(key flow, session *association, route Route) {
+	ctx, release := session.context(m.ctx)
+	defer release()
 	defer func() {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -456,14 +503,14 @@ func (m *UDP) run(key flow, session *association, route Route) {
 			m.sessionExit.Add(1)
 		}
 	}()
-	conn, err := outbound.DialUDP(m.ctx, route.Dialer, route.Outbound, key.target, route.Network.ConnectTimeout)
+	conn, err := outbound.DialUDP(ctx, route.Dialer, route.Outbound, key.target, route.Network.ConnectTimeout)
 	if err != nil {
 		m.failed.Add(1)
 		m.recordFailure(&m.openFailure, err)
 		return
 	}
 	defer conn.Close()
-	reply, err := key.listener.Reply(key.peer, key.target)
+	reply, err := key.listener.UDPReply(session.udpFlow, key.peer, key.target)
 	if err != nil {
 		m.failed.Add(1)
 		m.recordFailure(&m.replySetupFailure, err)
@@ -488,7 +535,7 @@ func (m *UDP) run(key flow, session *association, route Route) {
 		}
 	}
 	touch()
-	stop := context.AfterFunc(m.ctx, func() { conn.Close() })
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	received := make(chan struct{})
 	go func() {
@@ -521,7 +568,7 @@ func (m *UDP) run(key flow, session *association, route Route) {
 
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-received:
 			return

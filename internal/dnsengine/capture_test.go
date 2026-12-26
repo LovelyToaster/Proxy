@@ -11,7 +11,23 @@ import (
 	"proxy.local/m0/internal/packetbuf"
 )
 
-func TestSubmitPacketAllowsImmediateCallerBufferReleaseAndOverwrite(t *testing.T) {
+func TestUDPTokenDNSRejectionReleases(t *testing.T) {
+	engine := &Engine{workers: make(chan struct{}, 1)}
+	var released atomic.Int32
+	send := func([]byte) error { t.Error("invalid or rejected query was sent"); return nil }
+	release := func() { released.Add(1) }
+	engine.SubmitPacket(make([]byte, 4097), send, release)
+	engine.workers <- struct{}{}
+	engine.SubmitPacket([]byte{1, 2, 3}, send, release)
+	<-engine.workers
+	engine.SubmitPacket([]byte{1, 2, 3}, send, release)
+	engine.packets.Wait()
+	if n := released.Load(); n != 3 {
+		t.Fatalf("rejected DNS requests released %d of 3 tokens", n)
+	}
+}
+
+func TestUDPTokenDNSReplyAndCallerBufferRelease(t *testing.T) {
 	upstream, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -67,12 +83,20 @@ func TestSubmitPacketAllowsImmediateCallerBufferReleaseAndOverwrite(t *testing.T
 
 	pkt := packetbuf.Copy(wire)
 	gotAnswer := make(chan []byte, 1)
+	var released atomic.Int32
 	engine.SubmitPacket(pkt.Bytes(), func(answer []byte) error {
+		if released.Load() != 0 {
+			t.Error("released DNS token before async reply")
+		}
 		gotAnswer <- append([]byte(nil), answer...)
 		return nil
-	})
+	}, func() { released.Add(1) })
 	// Immediately release and poison the caller buffer as soon as SubmitPacket returns.
 	pkt.Release()
+	engine.packets.Wait()
+	if released.Load() != 1 {
+		t.Fatalf("DNS token released %d times", released.Load())
+	}
 
 	select {
 	case respWire := <-gotAnswer:

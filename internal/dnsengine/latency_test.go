@@ -186,13 +186,13 @@ func TestEngineSubmitPacketLatency(t *testing.T) {
 		sent++
 		mu.Unlock()
 		return nil
-	})
+	}, nil)
 	// Oversized packet failure
-	e.SubmitPacket(make([]byte, 4097), func([]byte) error { return nil })
+	e.SubmitPacket(make([]byte, 4097), func([]byte) error { return nil }, nil)
 	// Invalid wire packet failure
-	e.SubmitPacket([]byte{1, 2, 3}, func([]byte) error { return nil })
+	e.SubmitPacket([]byte{1, 2, 3}, func([]byte) error { return nil }, nil)
 	// Send error failure
-	e.SubmitPacket(wire, func([]byte) error { return errors.New("send failed") })
+	e.SubmitPacket(wire, func([]byte) error { return errors.New("send failed") }, nil)
 
 	e.packets.Wait()
 

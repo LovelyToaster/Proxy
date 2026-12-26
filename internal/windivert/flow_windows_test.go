@@ -3,6 +3,7 @@
 package windivert
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -175,6 +176,76 @@ func TestTCPFlowReleaseTupleReuse(t *testing.T) {
 	g.reapFlows(time.Now().Add(tcpFlowDrain))
 	if g.tcp[key] != current || g.reverse[current.alias] != current || !current.retireAt.IsZero() {
 		t.Fatal("old flow release interfered with the replacement")
+	}
+}
+
+func TestUDPTokenLifetime(t *testing.T) {
+	for _, idle := range []time.Duration{10 * time.Second, time.Minute, 10 * time.Minute} {
+		t.Run(idle.String(), func(t *testing.T) {
+			now := time.Now()
+			source := netip.MustParseAddrPort("192.0.2.1:53000")
+			cookie := udpTokenSequence.Add(1)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			flow := &udpFlow{source: source, cookie: cookie, seen: now}
+			g := Capture{
+				udp: map[netip.AddrPort]*udpFlow{source: flow}, tokens: map[uint64]*udpFlow{cookie: flow},
+				udpContext: ctx, flowLimit: 2, packets: make(chan datagram, 1),
+			}
+			token := tokenPeer(cookie)
+			lease, first, err := g.AcquireUDP(token)
+			if err != nil || lease != ctx {
+				t.Fatalf("acquire first token: %v", err)
+			}
+			_, second, err := g.AcquireUDP(token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first()
+			first()
+			if flow.holders != 1 {
+				t.Fatalf("shared token has %d holders, want 1", flow.holders)
+			}
+			if idle <= time.Minute {
+				g.reapFlows(now.Add(idle))
+				second()
+			}
+			g.reapFlows(now.Add(61 * time.Second))
+			if idle > time.Minute {
+				g.mu.Lock()
+				got, err := g.udpFlowLocked(token)
+				g.mu.Unlock()
+				if err != nil || got != flow {
+					t.Fatalf("delayed reply lookup after 61 s: %v", err)
+				}
+				second()
+				g.reapFlows(now.Add(idle))
+			}
+			if flow.holders != 0 || len(g.tokens) != 0 || len(g.udp) != 0 {
+				t.Fatal("expired token or holder survived after the last release")
+			}
+			if err := g.ReplyPacketFrom(token, netip.AddrPort{}, []byte("late")); err == nil {
+				t.Fatal("expired token accepted a delayed response")
+			}
+			p := tcpTestPacket(t, source, netip.MustParseAddrPort("198.51.100.1:123"), tcpFlagACK, 1)
+			p.data[9] = 17
+			binary.BigEndian.PutUint16(p.data[2:], 28)
+			binary.BigEndian.PutUint16(p.data[24:], 8)
+			p, err = parsePacket(p.data[:28])
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.queueUDP(p, [10]uint64{}, true)
+			received := <-g.packets
+			defer received.buf.Release()
+			if received.peer == token || g.udp[source] == flow {
+				t.Fatal("new datagram reused an expired token")
+			}
+			cancel()
+			if lease.Err() == nil {
+				t.Fatal("backend cancellation was not visible to its holders")
+			}
+		})
 	}
 }
 

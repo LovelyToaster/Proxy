@@ -2,6 +2,8 @@ package capture
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -12,6 +14,63 @@ import (
 	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/windivert"
 )
+
+type testUDPTokenBackend struct {
+	windowsBackend
+	ctx      context.Context
+	sent     int
+	released int
+}
+
+func (b *testUDPTokenBackend) AcquireUDP(netip.AddrPort) (context.Context, func(), error) {
+	return b.ctx, func() { b.released++ }, nil
+}
+
+func (b *testUDPTokenBackend) ReplyPacketFrom(netip.AddrPort, netip.AddrPort, []byte) error {
+	if b.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	b.sent++
+	return nil
+}
+
+func TestUDPTokenBackendSwap(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	first, next := &testUDPTokenBackend{ctx: ctx}, &testUDPTokenBackend{ctx: t.Context()}
+	g := Guard{backend: first, changed: make(chan struct{})}
+	listener := PacketListener{AcquireUDP: g.acquireUDP}
+	peer, target := netip.MustParseAddrPort("[fd00::1]:1"), netip.MustParseAddrPort("192.0.2.1:53")
+	flow, err := listener.BindUDP(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := listener.UDPReply(flow, peer, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.publish(next)
+	cancel()
+	if err := reply.Write([]byte("old")); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("old reply after backend replacement: %v", err)
+	}
+	flow.Release()
+	flow, err = listener.BindUDP(peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err = listener.UDPReply(flow, peer, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reply.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	flow.Release()
+	if first.sent != 0 || first.released != 1 || next.sent != 1 || next.released != 1 {
+		t.Fatalf("reply or release used the wrong backend: old=%+v, new=%+v", first, next)
+	}
+}
 
 type testWindowsBackend struct {
 	windowsBackend

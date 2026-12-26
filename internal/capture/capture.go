@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -52,6 +53,12 @@ type Reply struct {
 	Close func()
 }
 
+type UDPFlow struct {
+	Context context.Context
+	Send    func(from netip.AddrPort, payload []byte) error
+	Release func()
+}
+
 type PacketListener struct {
 	*net.UDPConn
 	closePacket     func() error
@@ -59,8 +66,29 @@ type PacketListener struct {
 	ReadPacket      func([]byte) (int, netip.AddrPort, netip.AddrPort, error)
 	ReadOwnedPacket func() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error)
 	Reply           func(peer, target netip.AddrPort) (Reply, error)
+	AcquireUDP      func(peer netip.AddrPort) (*UDPFlow, error)
 	KernelDrops     func() (uint64, error)
 	CaptureDrops    func() (uint64, error)
+}
+
+func (p *PacketListener) BindUDP(peer netip.AddrPort) (*UDPFlow, error) {
+	if p.AcquireUDP == nil {
+		return nil, nil
+	}
+	return p.AcquireUDP(peer)
+}
+
+func (p *PacketListener) UDPReply(flow *UDPFlow, peer, target netip.AddrPort) (Reply, error) {
+	if flow == nil {
+		return p.Reply(peer, target)
+	}
+	if flow.Context.Err() != nil {
+		return Reply{}, net.ErrClosed
+	}
+	return Reply{
+		Write: func(payload []byte) error { return flow.Send(target, payload) },
+		Close: func() {},
+	}, nil
 }
 
 func (p *PacketListener) Close() error {
