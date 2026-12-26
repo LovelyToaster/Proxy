@@ -47,6 +47,7 @@ type routeSnapshot struct {
 	cfg        config.Config
 	routes     *routing.Table
 	generation uint64
+	dialer     net.Dialer
 	udpPlans   map[string]*session.Route
 	udpKeyMode routing.UDPKeyMode
 	udpFixed   *session.Route
@@ -437,7 +438,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			continue
 		}
 
-		snap := s.snapshot()
+		snap := s.loadSnapshot()
 		if !snap.cfg.Network.TCPKeepAlive.Equal(listener.KeepAlive) {
 			if err := snap.cfg.Network.TCPKeepAlive.ApplyToConn(tcp); err != nil {
 				logging.Warnf("TCP keepalive: %v", err)
@@ -454,9 +455,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			logging.Warnf("TCP routing: %v", err)
 			continue
 		}
-		proxy := snap.cfg.Outbounds[name]
 		network := snap.cfg.Network
-		dialer := s.dns.Dialer(capture.Dialer(snap.cfg.Capture, network.TCPKeepAlive))
 		source := tcp.RemoteAddr().String()
 		if listener.Source != nil {
 			if src, err := listener.Source(tcp); err == nil && src.IsValid() {
@@ -494,6 +493,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 				s.dns.HandleStream(tcp)
 				return
 			}
+			dialer := snap.dialer
 			if listener.PrepareDialer != nil {
 				var err error
 				dialer, err = listener.PrepareDialer(tcp, dialer)
@@ -505,7 +505,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 					return
 				}
 			}
-			upstream, dialedTarget, err := s.dialTCPOutbound(ctx, dialer, name, proxy, target, network)
+			upstream, dialedTarget, err := s.dialTCPOutbound(ctx, snap, dialer, name, target)
 			if err != nil {
 				if ctx.Err() == nil {
 					s.tcpDialFailed.Add(1)
@@ -532,12 +532,12 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 
 func (s *state) dialTCPOutbound(
 	ctx context.Context,
+	snap *routeSnapshot,
 	dialer net.Dialer,
 	routeName string,
-	proxy config.Outbound,
 	target netip.AddrPort,
-	network config.Network,
 ) (stream.Conn, netip.AddrPort, error) {
+	proxy, network := snap.cfg.Outbounds[routeName], snap.cfg.Network
 	if proxy.Type != "direct" || !network.IsIPv6FallbackEnabled() || s.dns == nil {
 		conn, err := outbound.Dial(ctx, dialer, proxy, target, network.ConnectTimeout)
 		return conn, target, err
@@ -553,21 +553,16 @@ func (s *state) dialTCPOutbound(
 		deadline = ctxDeadline
 	}
 	lookupCtx, cancelLookup := context.WithDeadline(ctx, deadline)
-	candIPs := s.dns.FallbackIPv4s(lookupCtx, addr)
+	candIPs := s.dns.FallbackIPv4s(lookupCtx, addr, snap.dialer.Resolver)
 	cancelLookup()
 
 	var fallbacks []netip.AddrPort
-	if len(candIPs) > 0 {
-		routes := s.snapshot().routes
-		for _, v4 := range candIPs {
-			cand := netip.AddrPortFrom(v4, target.Port())
-			if routes != nil {
-				if candRoute, err := routes.Select(cand, "tcp"); err != nil || candRoute != routeName {
-					continue
-				}
-			}
-			fallbacks = append(fallbacks, cand)
+	for _, v4 := range candIPs {
+		cand := netip.AddrPortFrom(v4, target.Port())
+		if candRoute, err := snap.routes.Select(cand, "tcp"); err != nil || candRoute != routeName {
+			continue
 		}
+		fallbacks = append(fallbacks, cand)
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {

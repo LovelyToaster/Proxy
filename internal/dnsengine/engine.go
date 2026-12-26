@@ -494,8 +494,15 @@ func (e *Engine) exchangeWithFallback(policy string, up upstream.Upstream, fallb
 }
 
 func (e *Engine) answer(query *dns.Msg) (*dns.Msg, queryOutcome) {
-	g := e.current()
-	resp, outcome := e.answerCore(query)
+	return e.answerFor(query, nil)
+}
+
+func (e *Engine) answerFor(query *dns.Msg, expected *queryGeneration) (*dns.Msg, queryOutcome) {
+	g := expected
+	if g == nil {
+		g = e.current()
+	}
+	resp, outcome := e.answerCore(query, expected)
 	if e.fallbackMap != nil && resp != nil && resp.Rcode == dns.RcodeSuccess && len(query.Question) == 1 {
 		e.policyMu.RLock()
 		if g == e.current() {
@@ -506,7 +513,7 @@ func (e *Engine) answer(query *dns.Msg) (*dns.Msg, queryOutcome) {
 	return resp, outcome
 }
 
-func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
+func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg, queryOutcome) {
 	if query.Opcode != dns.OpcodeQuery {
 		return new(dns.Msg).SetRcode(query, dns.RcodeNotImplemented), outcomeUpstream
 	}
@@ -523,6 +530,10 @@ func (e *Engine) answerCore(query *dns.Msg) (*dns.Msg, queryOutcome) {
 		return new(dns.Msg).SetRcode(query, dns.RcodeServerFailure), outcomeFailure
 	}
 	g := e.current()
+	if expected != nil && expected != g {
+		e.policyMu.RUnlock()
+		return nil, outcomeFailure
+	}
 	g.live.Add(1)
 	defer g.live.Done()
 	policy := e.policy(question.Name)

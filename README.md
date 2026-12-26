@@ -40,7 +40,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 - 全局或网关接管使用本机上游时，Proxy 服务可以先于上游启动。上游监听尚不可识别时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并持续检查，流量按系统原有路径传输，可能直出。上游可识别后自动启用接管。运行中上游监听消失时，同样会撤销接管并等待恢复。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
 - 全局或网关接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
 - DNS 引擎：支持 `udp`、`tcp`、`doh`、`doh3`、`dot`、`doq` 与 `system` 上游。支持 `domain`、`domain_suffix` 与 `geosite` 规则分流。包含配置期与运行期依赖循环检测；内置 ARC/LRU 缓存、Serve-Stale 过期可用、冷未命中 SingleFlight 并发合并、`negative_ttl` 负缓存兜底、`system` 上游签名隔离缓存及本地持久化。
-- 出站与路由：出站支持 `direct`、`socks5`（含 UDP ASSOCIATE）与 `http`。路由规则支持按 `cidr`、`geoip`、`port` 与 `network` 匹配；`direct` 直连 TCP 默认启用连接级 IPv6→IPv4 Happy Eyeballs 错峰竞速回退（结合内置 DNS 关联与按需 `A` 记录补查，并发起路由一致性校验），`direct` 直连 UDP 按客户端源端点复用未连接套接字实现 Full-Cone NAT（保留一致的外部端口映射并接收任意对端打洞回包）。
+- 出站与路由：出站支持 `direct`、`socks5`（含 UDP ASSOCIATE）与 `http`。路由规则支持按 `cidr`、`geoip`、`port` 与 `network` 匹配。`direct` 直连 TCP 默认启用连接级 IPv6→IPv4 Happy Eyeballs 错峰竞速回退，结合内置 DNS 关联和按需 `A` 记录补查。单次 TCP 建连固定使用选路时的路由和 DNS 策略，IPv4 候选必须匹配同一出站。重载使原 DNS 关联失效时，继续尝试原 IPv6 地址。`direct` 直连 UDP 按客户端源端点复用未连接套接字实现 Full-Cone NAT，保留一致的外部端口映射并接收任意对端打洞回包。
 - 基础设施和 bootstrap 解析并发查询 A、AAAA，保留可用地址族的结果。普通 UDP/TCP DNS 与经代理的 DoH 将解析和多地址尝试计入上游总超时，并为后续地址预留时间。
 - 运维与状态：支持配置热重载（`proxy reload`），进程退出时自动清理路由与防火墙规则，支持分级日志（`debug` / `info` / `warn` / `error`）、内置内存日志缓冲区（`proxy logs -f`）与可选 Web 控制台（`web.enabled`，支持临时切换运行级别）。
 

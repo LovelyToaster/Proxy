@@ -111,9 +111,10 @@ func TestEngineFallbackIPv4sLazyTypeALookupAndReplace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer eng.Close()
+	resolver := eng.Dialer(net.Dialer{}).Resolver
 
 	// Unseen literal IPv6 returns nil without touching upstream.
-	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::9999")); len(got) != 0 {
+	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::9999"), resolver); len(got) != 0 {
 		t.Fatalf("expected nil for unseen IPv6, got %v", got)
 	}
 
@@ -132,7 +133,7 @@ func TestEngineFallbackIPv4sLazyTypeALookupAndReplace(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx] = eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe"))
+			results[idx] = eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe"), resolver)
 		}(i)
 	}
 	wg.Wait()
@@ -147,7 +148,7 @@ func TestEngineFallbackIPv4sLazyTypeALookupAndReplace(t *testing.T) {
 	}
 
 	// Subsequent call hits cached domainToV4 without another upstream query.
-	if res := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe")); len(res) != 1 || res[0] != netip.MustParseAddr("203.0.113.8") {
+	if res := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe"), resolver); len(res) != 1 || res[0] != netip.MustParseAddr("203.0.113.8") {
 		t.Fatalf("unexpected cached fallback IPv4s: %v", res)
 	}
 	if aLookups.Load() != 1 {
@@ -158,10 +159,10 @@ func TestEngineFallbackIPv4sLazyTypeALookupAndReplace(t *testing.T) {
 	qOnly := new(dns.Msg)
 	qOnly.SetQuestion("v6only.example.test.", dns.TypeAAAA)
 	_ = eng.handle(qOnly)
-	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::6666")); len(got) != 0 {
+	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::6666"), resolver); len(got) != 0 {
 		t.Fatalf("expected no fallback for IPv6-only domain, got %v", got)
 	}
-	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::6666")); len(got) != 0 {
+	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::6666"), resolver); len(got) != 0 {
 		t.Fatalf("expected no fallback on second call, got %v", got)
 	}
 	if v6OnlyLookups.Load() != 1 {
@@ -174,7 +175,8 @@ func TestEngineFallbackIPv4sLazyTypeALookupAndReplace(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.Replace(nextEng)
-	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe")); len(got) != 0 {
+	resolver = eng.Dialer(net.Dialer{}).Resolver
+	if got := eng.FallbackIPv4s(context.Background(), netip.MustParseAddr("2001:db8::cafe"), resolver); len(got) != 0 {
 		t.Fatalf("expected Replace() to clear fallback registry, got %v", got)
 	}
 }

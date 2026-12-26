@@ -26,8 +26,7 @@ const (
 	udpCacheL1L2
 )
 
-// buildRouteSnapshot constructs an immutable routing snapshot with prebuilt read-only
-// UDP outbound templates bound to the same-generation DNS resolver and platform dialer.
+// buildRouteSnapshot binds TCP and UDP to the same routing, DNS and platform dialer.
 func (s *state) buildRouteSnapshot(cfg config.Config, routes *routing.Table, generation uint64) *routeSnapshot {
 	dialer := s.dns.Dialer(capture.Dialer(cfg.Capture, cfg.Network.TCPKeepAlive))
 	plans := make(map[string]*session.Route, len(cfg.Outbounds))
@@ -71,6 +70,7 @@ func (s *state) buildRouteSnapshot(cfg config.Config, routes *routing.Table, gen
 		cfg:        cfg,
 		routes:     routes,
 		generation: generation,
+		dialer:     dialer,
 		udpPlans:   plans,
 		udpKeyMode: keyMode,
 		udpFixed:   fixed,

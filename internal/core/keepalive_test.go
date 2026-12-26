@@ -79,7 +79,7 @@ routing:
 		store:      geodata.ForConfig(configPath),
 		geoTimer:   make(chan struct{}, 1),
 	}
-	s.snap.Store(&routeSnapshot{cfg: cfg, routes: routes, generation: 1})
+	s.snap.Store(s.buildRouteSnapshot(cfg, routes, 1))
 	defer func() { s.routes.Close() }()
 
 	listeners, err := openListeners(cfg)

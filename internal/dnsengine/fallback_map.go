@@ -3,6 +3,7 @@ package dnsengine
 import (
 	"container/list"
 	"context"
+	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -202,7 +203,8 @@ func (r *fallbackRegistry) lookup(ip netip.Addr, now time.Time) (domain string, 
 
 // FallbackIPv4s returns sanitized IPv4 candidates associated with a previously resolved IPv6 target.
 // If only AAAA was queried earlier, it performs an on-demand bounded TypeA lookup via the DNS engine.
-func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr {
+// A retired resolver can no longer use the live association registry.
+func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr, resolver *net.Resolver) []netip.Addr {
 	if e == nil || e.fallbackMap == nil {
 		return nil
 	}
@@ -210,8 +212,14 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 	if !ip.IsValid() || !ip.Is6() {
 		return nil
 	}
+	e.policyMu.RLock()
+	if e.resolver != resolver || e.closed {
+		e.policyMu.RUnlock()
+		return nil
+	}
 	g := e.current()
 	domain, v4s, domainKnown, hasV4Entry := e.fallbackMap.lookup(ip, time.Now())
+	e.policyMu.RUnlock()
 	if !domainKnown {
 		return nil
 	}
@@ -222,14 +230,21 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 	lookupCtx, cancel := context.WithTimeout(ctx, fallbackLookupWaitLimit)
 	defer cancel()
 	ch := g.fallback.DoChan(domain, func() (any, error) {
-		if _, cached, _, ok := e.fallbackMap.lookup(ip, time.Now()); ok {
+		e.policyMu.RLock()
+		if g != e.current() {
+			e.policyMu.RUnlock()
+			return nil, nil
+		}
+		_, cached, _, ok := e.fallbackMap.lookup(ip, time.Now())
+		e.policyMu.RUnlock()
+		if ok {
 			return cached, nil
 		}
 		req := new(dns.Msg)
 		req.Id = dns.Id()
 		req.RecursionDesired = true
 		req.SetQuestion(dns.Fqdn(domain), dns.TypeA)
-		resp, _ := e.answer(req)
+		resp, _ := e.answerFor(req, g)
 		if resp == nil || (resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError) {
 			return []netip.Addr(nil), nil
 		}
@@ -246,6 +261,9 @@ func (e *Engine) FallbackIPv4s(ctx context.Context, ip netip.Addr) []netip.Addr 
 
 	select {
 	case res := <-ch:
+		if g != e.current() {
+			return nil
+		}
 		resolved, _ := res.Val.([]netip.Addr)
 		return filterFallbackIPv4s(ip, resolved)
 	case <-lookupCtx.Done():

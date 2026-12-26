@@ -8,12 +8,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/dnsengine"
+	"proxy.local/m0/internal/geodata"
 	"proxy.local/m0/internal/routing"
 )
 
@@ -220,16 +222,18 @@ func TestDialTCPOutboundRespectsRouteConsistencyAndOutboundType(t *testing.T) {
 	defer table.Close()
 
 	st := &state{dns: eng}
-	st.snap.Store(&routeSnapshot{routes: table})
-
-	netCfg := config.Network{
-		ConnectTimeout:    500 * time.Millisecond,
-		IPv6FallbackDelay: 20 * time.Millisecond,
+	cfg := config.Config{
+		Network: config.Network{ConnectTimeout: 500 * time.Millisecond, IPv6FallbackDelay: 20 * time.Millisecond},
+		Outbounds: map[string]config.Outbound{
+			"direct":    {Type: "direct"},
+			"socks_out": {Type: "socks5", Address: "127.0.0.1:1"},
+		},
 	}
 	deadV6 := netip.AddrPortFrom(netip.IPv6Loopback(), echoAddr.Port())
 
 	// 1. Route consistency check must reject 127.0.0.1 because it routes to proxy_out, not direct.
-	if conn, _, err := st.dialTCPOutbound(context.Background(), net.Dialer{}, "direct", config.Outbound{Type: "direct"}, deadV6, netCfg); err == nil {
+	split := st.buildRouteSnapshot(cfg, table, 1)
+	if conn, _, err := st.dialTCPOutbound(context.Background(), split, split.dialer, "direct", deadV6); err == nil {
 		conn.Close()
 		t.Fatal("expected route-mismatch IPv4 fallback to be rejected")
 	}
@@ -242,10 +246,121 @@ func TestDialTCPOutboundRespectsRouteConsistencyAndOutboundType(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sameTable.Close()
-	st.snap.Store(&routeSnapshot{routes: sameTable})
-	if conn, _, err := st.dialTCPOutbound(context.Background(), net.Dialer{}, "socks_out", config.Outbound{Type: "socks5", Address: "127.0.0.1:1"}, deadV6, netCfg); err == nil {
+	same := st.buildRouteSnapshot(cfg, sameTable, 2)
+	if conn, _, err := st.dialTCPOutbound(context.Background(), same, same.dialer, "socks_out", deadV6); err == nil {
 		conn.Close()
 		t.Fatal("expected socks5 outbound not to fall back to direct IPv4")
+	}
+}
+
+func TestTCPGenerationFallback(t *testing.T) {
+	for _, phase := range []string{"before lookup", "during lookup", "retired DNS"} {
+		t.Run(phase, func(t *testing.T) {
+			ipv4 := startEchoIPv4(t)
+			ipv6 := netip.AddrPortFrom(netip.IPv6Loopback(), ipv4.Port())
+			lookupStarted := make(chan struct{})
+			lookupRelease := make(chan struct{})
+			var started, released sync.Once
+			release := func() { released.Do(func() { close(lookupRelease) }) }
+			upstream := startMockDNSUDP(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				resp := new(dns.Msg).SetReply(q)
+				name := q.Question[0].Name
+				if q.Question[0].Qtype == dns.TypeA {
+					started.Do(func() { close(lookupStarted) })
+					<-lookupRelease
+					rr, _ := dns.NewRR(name + " 60 IN A 127.0.0.1")
+					resp.Answer = []dns.RR{rr}
+				} else {
+					rr, _ := dns.NewRR(name + " 60 IN AAAA ::1")
+					resp.Answer = []dns.RR{rr}
+				}
+				_ = w.WriteMsg(resp)
+			}))
+			defer release()
+			cfg := config.Config{
+				Network:   config.Network{ConnectTimeout: 2 * time.Second, IPv6FallbackDelay: 15 * time.Millisecond},
+				Outbounds: map[string]config.Outbound{"direct": {Type: "direct"}},
+				Routing:   config.Routing{Rules: []config.Rule{{Outbound: "direct"}}},
+				DNS: config.DNS{
+					Enabled: true, Timeout: time.Second,
+					Upstreams: map[string]config.DNSUpstream{"up": {Type: "udp", Address: upstream.String()}},
+					Rules:     []config.DNSRule{{Upstream: "up"}},
+				},
+			}
+			oldCfg := cfg
+			if phase != "retired DNS" {
+				oldCfg.Routing.Rules = []config.Rule{
+					{CIDR: netip.MustParsePrefix("127.0.0.1/32"), Outbound: "proxy"},
+					{Outbound: "direct"},
+				}
+			}
+			engine, err := dnsengine.New(cfg.DNS, net.Dialer{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { engine.Close() })
+			s := makeUDPTestState(t, oldCfg, 1, engine)
+			old := s.loadSnapshot()
+			name, err := old.routes.Select(ipv6, "tcp")
+			if err != nil || name != "direct" {
+				t.Fatalf("initial route = %q, %v", name, err)
+			}
+			q := new(dns.Msg).SetQuestion("generation.test.", dns.TypeAAAA)
+			engine.ServeDNS(nopResponseWriter{}, q)
+			newRoutes, err := routing.Open(cfg.Routing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer newRoutes.Close()
+			var nextDNS *dnsengine.Engine
+			if phase == "retired DNS" {
+				nextDNS, err = dnsengine.Prepare(cfg.DNS, net.Dialer{}, cfg.Outbounds)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			dialOld := func() bool {
+				conn, _, err := s.dialTCPOutbound(t.Context(), old, old.dialer, name, ipv6)
+				if conn != nil {
+					conn.Close()
+				}
+				return err == nil
+			}
+			oldConnected := make(chan bool, 1)
+			if phase == "during lookup" {
+				go func() { oldConnected <- dialOld() }()
+				select {
+				case <-lookupStarted:
+				case <-time.After(time.Second):
+					t.Fatal("old connection did not start its A lookup")
+				}
+			}
+			s.publish(cfg, newRoutes, nextDNS, geodata.Manifest{})
+			release()
+			current := s.loadSnapshot()
+			if current.generation != 2 || old.dialer.Resolver == nil || current.udpPlans["direct"].Dialer.Resolver != current.dialer.Resolver {
+				t.Fatal("TCP and UDP dialers were not published with the new route snapshot")
+			}
+			if phase == "retired DNS" {
+				if old.dialer.Resolver == current.dialer.Resolver {
+					t.Fatal("TCP dialer did not change after DNS replacement")
+				}
+				engine.ServeDNS(nopResponseWriter{}, q)
+			}
+			if phase != "during lookup" {
+				oldConnected <- dialOld()
+			}
+			if <-oldConnected {
+				t.Fatal("old IPv6 connection used an IPv4 fallback from the new generation")
+			}
+			conn, target, err := s.dialTCPOutbound(t.Context(), current, current.dialer, name, ipv6)
+			if conn != nil {
+				conn.Close()
+			}
+			if err != nil || target != ipv4 {
+				t.Fatalf("new connection target = %s, error = %v, want %s", target, err, ipv4)
+			}
+		})
 	}
 }
 
