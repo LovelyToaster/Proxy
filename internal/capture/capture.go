@@ -12,10 +12,24 @@ import (
 type Listener struct {
 	net.Listener
 	Destination   func(*net.TCPConn) (netip.AddrPort, error)
-	Source        func(*net.TCPConn) (netip.AddrPort, error)
+	AcquireTCP    func(*net.TCPConn) (TCPFlow, error)
 	PrepareDialer func(*net.TCPConn, net.Dialer) (net.Dialer, error)
 	KeepAlive     config.TCPKeepAlive
 	Transparent   bool
+}
+
+type TCPFlow struct {
+	Target  netip.AddrPort
+	Source  netip.AddrPort
+	Release func()
+}
+
+func (l Listener) AcceptedTCP(conn *net.TCPConn) (TCPFlow, error) {
+	if l.AcquireTCP != nil {
+		return l.AcquireTCP(conn)
+	}
+	target, err := l.Destination(conn)
+	return TCPFlow{Target: target}, err
 }
 
 func effectiveTCPKeepAlive(opts ...config.TCPKeepAlive) config.TCPKeepAlive {

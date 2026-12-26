@@ -4,75 +4,94 @@ package windivert
 
 import (
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
 )
 
-func TestCaptureDestinationAndSource(t *testing.T) {
-	client := netip.MustParseAddrPort("192.168.1.100:54321")
-	target := netip.MustParseAddrPort("150.171.27.11:443")
-	alias := netip.MustParseAddrPort("150.171.27.11:10708")
-
-	flow := &tcpFlow{
-		key:   flowKey{source: client, target: target},
-		alias: alias,
-	}
-	flow.seen.Store(time.Now().UnixNano())
-
-	cap := &Capture{
-		reverse: map[netip.AddrPort]*tcpFlow{
-			alias: flow,
-		},
-	}
-
-	// Create a dummy in-memory TCP pipe or loopback listener to get a *net.TCPConn
-	// Wait, conn.RemoteAddr() in Destination and Source is (*net.TCPAddr).AddrPort()
-	// Let's test using a net.Pipe or local TCP pair
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+func TestTCPFlowLifetimeAccepted(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		t.Skip("local socket not permitted in sandbox")
+		t.Fatal(err)
 	}
-	defer l.Close()
-
-	// If local socket works, we can connect; otherwise, we can test flow lookup logic
-	connCh := make(chan *net.TCPConn, 1)
-	go func() {
-		c, err := l.Accept()
-		if err == nil {
-			connCh <- c.(*net.TCPConn)
-		}
-	}()
-
-	clientConn, err := net.Dial("tcp", l.Addr().String())
+	defer listener.Close()
+	conn, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
 	if err != nil {
-		t.Skip("local socket not permitted in sandbox")
+		t.Fatal(err)
 	}
-	defer clientConn.Close()
-
-	accepted := <-connCh
+	defer conn.Close()
+	accepted, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer accepted.Close()
 
-	// Populate reverse map with accepted.RemoteAddr()
-	acceptedPeer := accepted.RemoteAddr().(*net.TCPAddr).AddrPort()
-	cap.reverse[acceptedPeer] = flow
-
-	gotTarget, err := cap.Destination(accepted)
+	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
-		t.Fatalf("Destination failed: %v", err)
+		t.Fatal(err)
 	}
-	if gotTarget != target {
-		t.Fatalf("got target %v, want %v", gotTarget, target)
+	defer reservation.Close()
+	client := netip.MustParseAddrPort("192.0.2.1:54321")
+	target := netip.MustParseAddrPort("198.51.100.1:443")
+	alias := accepted.RemoteAddr().(*net.TCPAddr).AddrPort()
+	flow := &tcpFlow{key: flowKey{client, target}, alias: alias, reservation: reservation, external: true}
+	g := Capture{tcp: map[flowKey]*tcpFlow{flow.key: flow}, reverse: map[netip.AddrPort]*tcpFlow{alias: flow}}
+	g.config.Port = 15090
+
+	gotTarget, gotSource, release, err := g.AcquireTCP(accepted)
+	if err != nil || gotTarget != target || gotSource != client || release == nil {
+		t.Fatalf("acquire target=%v source=%v release=%t err=%v", gotTarget, gotSource, release != nil, err)
+	}
+	defer release()
+	if _, _, _, err := g.AcquireTCP(accepted); err == nil {
+		t.Fatal("second accept acquired an already held mapping")
+	}
+	now := time.Now()
+	flow.seen.Store(now.Add(-301 * time.Second).UnixNano())
+	g.reapFlows(now)
+	if g.tcp[flow.key] != flow || g.reverse[alias] != flow {
+		t.Fatal("idle mapping disappeared while the connection held it")
 	}
 
-	gotSource, err := cap.Source(accepted)
+	for _, packet := range []struct {
+		source, target netip.AddrPort
+	}{
+		{client, target},
+		{netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), g.config.Port), alias},
+	} {
+		p := tcpTestPacket(t, packet.source, packet.target, 0x10, 1)
+		var address [10]uint64
+		if _, rewritten, consumed := g.redirectTCP(p, &address, true); !rewritten || consumed {
+			t.Fatalf("traffic %s -> %s was lost after inactivity", packet.source, packet.target)
+		}
+	}
+	release()
+	g.reapFlows(now.Add(301 * time.Second))
+	if len(g.tcp) != 0 || len(g.reverse) != 0 {
+		t.Fatal("released mapping was not reaped")
+	}
+	if err := reservation.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("reservation was still open: %v", err)
+	}
+}
+
+func tcpTestPacket(t *testing.T, source, target netip.AddrPort, flags byte, sequence uint32) packet {
+	t.Helper()
+	raw := make([]byte, 40)
+	raw[0], raw[9], raw[32], raw[33] = 0x45, 6, 0x50, flags
+	binary.BigEndian.PutUint16(raw[2:], uint16(len(raw)))
+	copy(raw[12:16], source.Addr().AsSlice())
+	copy(raw[16:20], target.Addr().AsSlice())
+	binary.BigEndian.PutUint16(raw[20:], source.Port())
+	binary.BigEndian.PutUint16(raw[22:], target.Port())
+	binary.BigEndian.PutUint32(raw[24:], sequence)
+	p, err := parsePacket(raw)
 	if err != nil {
-		t.Fatalf("Source failed: %v", err)
+		t.Fatal(err)
 	}
-	if gotSource != client {
-		t.Fatalf("got source %v, want %v (client real address)", gotSource, client)
-	}
+	return p
 }
 
 func TestGatewayExternalTCPRedirectAndReply(t *testing.T) {

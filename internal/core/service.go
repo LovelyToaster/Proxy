@@ -430,12 +430,19 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			return err
 		}
 		tcp := in.(*net.TCPConn)
-		target, err := listener.Destination(tcp)
+		flow, err := listener.AcceptedTCP(tcp)
 		if err != nil {
 			tcp.Close()
 			s.tcpRoutingFailed.Add(1)
 			logging.Warnf("TCP destination: %v", err)
 			continue
+		}
+		target := flow.Target
+		closeTCP := func() {
+			tcp.Close()
+			if flow.Release != nil {
+				flow.Release()
+			}
 		}
 
 		snap := s.loadSnapshot()
@@ -450,17 +457,15 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 			name, err = snap.routes.Select(target, "tcp")
 		}
 		if err != nil {
-			tcp.Close()
+			closeTCP()
 			s.tcpRoutingFailed.Add(1)
 			logging.Warnf("TCP routing: %v", err)
 			continue
 		}
 		network := snap.cfg.Network
 		source := tcp.RemoteAddr().String()
-		if listener.Source != nil {
-			if src, err := listener.Source(tcp); err == nil && src.IsValid() {
-				source = src.String()
-			}
+		if flow.Source.IsValid() {
+			source = flow.Source.String()
 		}
 		logging.Debugf("TCP accept %s -> %s via %s", source, target, name)
 
@@ -473,7 +478,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 				s.lastRejectWarning = now
 			}
 			s.mu.Unlock()
-			tcp.Close()
+			closeTCP()
 			if warn {
 				logging.Warnf("TCP connection limit reached (max=%d)", snap.cfg.Network.MaxConnections)
 			}
@@ -485,7 +490,7 @@ func (s *state) serveTCP(ctx context.Context, listener capture.Listener, workers
 		s.mu.Unlock()
 
 		workers.Go(func() {
-			defer tcp.Close()
+			defer closeTCP()
 			defer func() { s.mu.Lock(); delete(s.active, id); s.mu.Unlock() }()
 			stopClient := context.AfterFunc(ctx, func() { tcp.Close() })
 			defer stopClient()

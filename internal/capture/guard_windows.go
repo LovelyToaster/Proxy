@@ -17,8 +17,7 @@ type windowsBackend interface {
 	Close() error
 	Done() <-chan struct{}
 	CheckUpstreams() error
-	Destination(*net.TCPConn) (netip.AddrPort, error)
-	Source(*net.TCPConn) (netip.AddrPort, error)
+	AcquireTCP(*net.TCPConn) (target, source netip.AddrPort, release func(), err error)
 	PacketStats() map[string]any
 	UDPDrops() (uint64, error)
 	ReadPacket([]byte) (int, netip.AddrPort, netip.AddrPort, error)
@@ -150,20 +149,13 @@ func (g *Guard) Close() error {
 	return g.err
 }
 
-func (g *Guard) destination(conn *net.TCPConn) (netip.AddrPort, error) {
+func (g *Guard) acquireTCP(conn *net.TCPConn) (TCPFlow, error) {
 	backend, _ := g.snapshot()
 	if backend == nil {
-		return netip.AddrPort{}, net.ErrClosed
+		return TCPFlow{}, net.ErrClosed
 	}
-	return backend.Destination(conn)
-}
-
-func (g *Guard) source(conn *net.TCPConn) (netip.AddrPort, error) {
-	backend, _ := g.snapshot()
-	if backend == nil {
-		return netip.AddrPort{}, net.ErrClosed
-	}
-	return backend.Source(conn)
+	target, source, release, err := backend.AcquireTCP(conn)
+	return TCPFlow{Target: target, Source: source, Release: release}, err
 }
 
 func (g *Guard) udpDrops() (uint64, error) {

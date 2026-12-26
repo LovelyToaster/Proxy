@@ -31,6 +31,8 @@ type tcpFlow struct {
 	sequence    uint32
 	address     [10]uint64
 	external    bool
+	accepted    bool // guarded by Capture.mu
+	held        bool // guarded by Capture.mu
 }
 
 func (f *tcpFlow) touch(nowUnixNano int64) {
@@ -706,32 +708,30 @@ func (g *Capture) selectedPID(p packet, pid uint32) bool {
 	return true
 }
 
-func (g *Capture) Destination(conn *net.TCPConn) (netip.AddrPort, error) {
+func (g *Capture) AcquireTCP(conn *net.TCPConn) (target, source netip.AddrPort, release func(), err error) {
 	peer := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
-	g.mu.RLock()
-	flow := g.reverse[peer]
-	if flow == nil {
-		g.mu.RUnlock()
-		return netip.AddrPort{}, errors.New("unknown WinDivert TCP alias")
+	peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closing.Load() {
+		return netip.AddrPort{}, netip.AddrPort{}, nil, net.ErrClosed
 	}
-	target := flow.key.target
-	g.mu.RUnlock()
-	flow.touch(time.Now().UnixNano())
-	return target, nil
-}
-
-func (g *Capture) Source(conn *net.TCPConn) (netip.AddrPort, error) {
-	peer := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
-	g.mu.RLock()
 	flow := g.reverse[peer]
-	if flow == nil {
-		g.mu.RUnlock()
-		return netip.AddrPort{}, errors.New("unknown WinDivert TCP alias")
+	if flow == nil || g.tcp[flow.key] != flow {
+		return netip.AddrPort{}, netip.AddrPort{}, nil, errors.New("unknown WinDivert TCP alias")
 	}
-	source := flow.key.source
-	g.mu.RUnlock()
-	flow.touch(time.Now().UnixNano())
-	return source, nil
+	if flow.accepted {
+		return netip.AddrPort{}, netip.AddrPort{}, nil, errors.New("WinDivert TCP flow already accepted")
+	}
+	flow.accepted, flow.held = true, true
+	return flow.key.target, flow.key.source, func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.tcp[flow.key] == flow && g.reverse[peer] == flow && flow.held {
+			flow.held = false
+			flow.touch(time.Now().UnixNano())
+		}
+	}, nil
 }
 
 func tokenPeer(cookie uint64) netip.AddrPort {
@@ -872,21 +872,25 @@ func (g *Capture) reap() {
 			return
 		case now := <-ticker.C:
 			g.packetDrops.Add(uint64(g.fragments.Expire(now)))
-			g.mu.Lock()
-			for key, flow := range g.tcp {
-				if now.Sub(time.Unix(0, flow.seen.Load())) > 5*time.Minute {
-					delete(g.tcp, key)
-					delete(g.reverse, flow.alias)
-					flow.reservation.Close()
-				}
-			}
-			for key, flow := range g.udp {
-				if now.Sub(flow.seen) > time.Minute {
-					delete(g.udp, key)
-					delete(g.tokens, flow.cookie)
-				}
-			}
-			g.mu.Unlock()
+			g.reapFlows(now)
+		}
+	}
+}
+
+func (g *Capture) reapFlows(now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for key, flow := range g.tcp {
+		if !flow.held && now.Sub(time.Unix(0, flow.seen.Load())) > 5*time.Minute {
+			delete(g.tcp, key)
+			delete(g.reverse, flow.alias)
+			flow.reservation.Close()
+		}
+	}
+	for key, flow := range g.udp {
+		if now.Sub(flow.seen) > time.Minute {
+			delete(g.udp, key)
+			delete(g.tokens, flow.cookie)
 		}
 	}
 }

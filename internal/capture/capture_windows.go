@@ -120,8 +120,7 @@ func BindGuard(listeners []Listener, guard *Guard) {
 	}
 	for i := range listeners {
 		if listeners[i].Transparent {
-			listeners[i].Destination = guard.destination
-			listeners[i].Source = guard.source
+			listeners[i].AcquireTCP = guard.acquireTCP
 		}
 	}
 }
