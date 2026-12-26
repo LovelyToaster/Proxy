@@ -8,11 +8,11 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"proxy.local/m0/internal/capture"
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/monotime"
 	"proxy.local/m0/internal/outbound"
 	"proxy.local/m0/internal/packetbuf"
 )
@@ -400,17 +400,10 @@ func (m *UDP) runDirect(key directKey, session *association, route Route) {
 	m.opened[route.Name]++
 	m.mu.Unlock()
 
-	throttle := min(time.Second, route.Network.UDPTimeout/4)
-	var lastTouch atomic.Int64
+	activity := monotime.NewIdleDeadline(route.Network.UDPTimeout)
 	touch := func() {
-		now := time.Now()
-		nowNano := now.UnixNano()
-		prev := lastTouch.Load()
-		if prev != 0 && nowNano-prev < int64(throttle) {
-			return
-		}
-		if lastTouch.CompareAndSwap(prev, nowNano) {
-			_ = conn.SetDeadline(now.Add(route.Network.UDPTimeout))
+		if deadline, update := activity.Next(); update {
+			_ = conn.SetDeadline(deadline)
 		}
 	}
 	touch()
@@ -521,17 +514,10 @@ func (m *UDP) run(key flow, session *association, route Route) {
 	m.opened[route.Name]++
 	m.mu.Unlock()
 
-	throttle := min(time.Second, route.Network.UDPTimeout/4)
-	var lastTouch atomic.Int64
+	activity := monotime.NewIdleDeadline(route.Network.UDPTimeout)
 	touch := func() {
-		now := time.Now()
-		nowNano := now.UnixNano()
-		prev := lastTouch.Load()
-		if prev != 0 && nowNano-prev < int64(throttle) {
-			return
-		}
-		if lastTouch.CompareAndSwap(prev, nowNano) {
-			_ = conn.SetDeadline(now.Add(route.Network.UDPTimeout))
+		if deadline, update := activity.Next(); update {
+			_ = conn.SetDeadline(deadline)
 		}
 	}
 	touch()

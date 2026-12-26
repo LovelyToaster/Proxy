@@ -13,6 +13,52 @@ import (
 	"proxy.local/m0/internal/config"
 )
 
+func TestClockJumpUDPActivityAcrossIdleWindow(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	manager := NewUDP(func(netip.AddrPort) (Route, error) {
+		return Route{Name: "direct", Outbound: config.Outbound{Type: "direct"}, Network: config.Network{MaxUDPSessions: 4, UDPTimeout: 300 * time.Millisecond}}, nil
+	})
+	defer manager.Close()
+	replies := make(chan byte, 1)
+	listener := &capture.PacketListener{Reply: func(_, _ netip.AddrPort) (capture.Reply, error) {
+		return capture.Reply{Write: func(p []byte) error { replies <- p[0]; return nil }, Close: func() {}}, nil
+	}}
+	peer, target := netip.MustParseAddrPort("127.0.0.1:40000"), server.LocalAddr().(*net.UDPAddr).AddrPort()
+	_ = server.SetDeadline(time.Now().Add(2 * time.Second))
+	var mapped netip.AddrPort
+	for i := range 10 {
+		manager.submit(listener, peer, target, []byte{byte(i)})
+		var data [1]byte
+		_, source, err := server.ReadFromUDPAddrPort(data[:])
+		if err != nil || data[0] != byte(i) {
+			t.Fatalf("packet %d received %v, %v", i, data, err)
+		}
+		if mapped.IsValid() && source != mapped {
+			t.Fatalf("UDP endpoint changed from %s to %s", mapped, source)
+		}
+		mapped = source
+		if _, err := server.WriteToUDPAddrPort(data[:], source); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case reply := <-replies:
+			if reply != byte(i) {
+				t.Fatalf("packet %d got reply %d", i, reply)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("packet %d did not receive a reply", i)
+		}
+		time.Sleep(55 * time.Millisecond)
+	}
+	if opened := manager.Stats().Opened["direct"]; opened != 1 {
+		t.Fatalf("opened %d direct sessions during relay", opened)
+	}
+}
+
 func TestUDPTokenDirectTargetsAndBackendStop(t *testing.T) {
 	backend, stop := context.WithCancel(t.Context())
 	defer stop()

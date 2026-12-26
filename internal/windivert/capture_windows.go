@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/windows"
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/monotime"
 	"proxy.local/m0/internal/packetbuf"
 	"proxy.local/m0/internal/selfsocket"
 )
@@ -39,7 +40,7 @@ type tcpFlow struct {
 	key         flowKey
 	alias       netip.AddrPort
 	reservation *net.TCPListener
-	seen        atomic.Int64
+	seen        monotime.Activity
 	sequence    uint32
 	address     [10]uint64
 	external    bool
@@ -60,11 +61,8 @@ func (f *tcpFlow) observeClose(flags byte, direction uint8, now time.Time) {
 	}
 }
 
-func (f *tcpFlow) touch(nowUnixNano int64) {
-	prev := f.seen.Load()
-	if nowUnixNano-prev > int64(time.Second) {
-		f.seen.Store(nowUnixNano)
-	}
+func (f *tcpFlow) touch(now time.Time) {
+	f.seen.Touch(monotime.Tick(now), time.Second+time.Nanosecond)
 }
 
 type udpFlow struct {
@@ -73,7 +71,7 @@ type udpFlow struct {
 	cookie     uint64
 	template   udpHeaderTemplate
 	address    [10]uint64
-	seen       time.Time
+	seen       time.Duration
 	external   bool
 	holders    int
 }
@@ -663,11 +661,10 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 			alias = netip.AddrPortFrom(p.target.Addr(), alias.Port())
 		}
 		flow = &tcpFlow{key: key, alias: alias, reservation: reservation, sequence: sequence, address: *address, external: external}
-		flow.seen.Store(time.Now().UnixNano())
 		g.tcp[key], g.reverse[alias] = flow, flow
 	}
 	now := time.Now()
-	flow.touch(now.UnixNano())
+	flow.touch(now)
 	flow.observeClose(flags, tcpFINClient, now)
 	local := loopback(p.target.Addr())
 	if flow.external {
@@ -682,7 +679,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 
 func (g *Capture) touchTCP(flow *tcpFlow, flags byte, direction uint8) {
 	now := time.Now()
-	flow.touch(now.UnixNano())
+	flow.touch(now)
 	if flags&(tcpFlagFIN|tcpFlagRST) != 0 {
 		g.mu.Lock()
 		defer g.mu.Unlock()
@@ -845,7 +842,7 @@ func (g *Capture) queueUDP(p packet, address [10]uint64, external bool) bool {
 		g.udp[p.source], g.tokens[flow.cookie] = flow, flow
 	}
 	flow.lastTarget = p.target
-	flow.seen = time.Now()
+	flow.seen = monotime.Tick(time.Now())
 	flow.template = makeUDPHeaderTemplate(p.data, p.source.Addr().Is6())
 	flow.address = address
 	flow.external = external
@@ -907,7 +904,7 @@ func (g *Capture) ReplyPacketFrom(peer, from netip.AddrPort, payload []byte) err
 	if !from.IsValid() {
 		from = flow.lastTarget
 	}
-	flow.seen = time.Now()
+	flow.seen = monotime.Tick(time.Now())
 	g.mu.Unlock()
 	buf, err := buildUDPResponse(tpl, from, source, payload)
 	if err != nil {
@@ -965,6 +962,7 @@ func (g *Capture) reap() {
 }
 
 func (g *Capture) reapFlows(now time.Time) {
+	tick := monotime.Tick(now)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, flow := range g.tcp {
@@ -975,12 +973,12 @@ func (g *Capture) reapFlows(now time.Time) {
 			if !now.Before(flow.retireAt) {
 				g.removeTCPFlowLocked(flow)
 			}
-		} else if now.Sub(time.Unix(0, flow.seen.Load())) > 5*time.Minute {
+		} else if flow.seen.Age(tick) > 5*time.Minute {
 			g.removeTCPFlowLocked(flow)
 		}
 	}
 	for key, flow := range g.udp {
-		if flow.holders == 0 && now.Sub(flow.seen) > time.Minute {
+		if flow.holders == 0 && tick-flow.seen > time.Minute {
 			delete(g.udp, key)
 			delete(g.tokens, flow.cookie)
 		}

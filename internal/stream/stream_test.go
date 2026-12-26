@@ -8,7 +8,6 @@ import (
 	"net"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,6 +84,37 @@ func TestRelayBidirectionalAndIdle(t *testing.T) {
 	wg.Wait()
 	if err := <-done; err != nil {
 		t.Fatalf("Relay: %v", err)
+	}
+}
+
+func TestClockJumpRelayActivityAcrossIdleWindow(t *testing.T) {
+	client, inbound := rawTCPLoopbackPair(t)
+	outbound, server := rawTCPLoopbackPair(t)
+	defer client.Close()
+	defer inbound.Close()
+	defer outbound.Close()
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() { done <- Relay(inbound, outbound, 300*time.Millisecond) }()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = server.SetDeadline(time.Now().Add(2 * time.Second))
+	for i := range 10 {
+		for _, direction := range [][2]net.Conn{{client, server}, {server, client}} {
+			from, to := direction[0], direction[1]
+			if _, err := from.Write([]byte{byte(i)}); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := io.ReadFull(to, got[:]); err != nil || got[0] != byte(i) {
+				t.Fatalf("relay message %d = %v, %v", i, got, err)
+			}
+		}
+		time.Sleep(55 * time.Millisecond)
+	}
+	_ = client.CloseWrite()
+	_ = server.CloseWrite()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -513,25 +543,7 @@ func (r testActiveReader) Read(p []byte) (int, error) {
 }
 
 func relayWithBufSize(client, server Conn, idle time.Duration, bufSize int) error {
-	var touch func()
-	if idle > 0 {
-		throttle := min(time.Second, idle/4)
-		var lastTouch atomic.Int64
-		touch = func() {
-			now := time.Now()
-			nowNano := now.UnixNano()
-			prev := lastTouch.Load()
-			if prev != 0 && nowNano-prev < int64(throttle) {
-				return
-			}
-			if lastTouch.CompareAndSwap(prev, nowNano) {
-				deadline := now.Add(idle)
-				_ = client.SetDeadline(deadline)
-				_ = server.SetDeadline(deadline)
-			}
-		}
-		touch()
-	}
+	touch := relayDeadline(client, server, idle)
 	copyHalf := func(dst, src Conn) error {
 		buf := make([]byte, bufSize)
 		var reader io.Reader = src

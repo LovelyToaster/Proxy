@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"proxy.local/m0/internal/monotime"
 )
 
 func acceptTestTCP(t *testing.T) *net.TCPConn {
@@ -55,7 +57,7 @@ func TestTCPFlowLifetimeAccepted(t *testing.T) {
 		t.Fatal("second accept acquired an already held mapping")
 	}
 	now := time.Now()
-	flow.seen.Store(now.Add(-301 * time.Second).UnixNano())
+	flow.seen.Touch(monotime.Tick(now.Add(-301*time.Second)), 0)
 	g.reapFlows(now)
 	if g.tcp[flow.key] != flow || g.reverse[alias] != flow {
 		t.Fatal("idle mapping disappeared while the connection held it")
@@ -187,7 +189,7 @@ func TestUDPTokenLifetime(t *testing.T) {
 			cookie := udpTokenSequence.Add(1)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			flow := &udpFlow{source: source, cookie: cookie, seen: now}
+			flow := &udpFlow{source: source, cookie: cookie, seen: monotime.Tick(now)}
 			g := Capture{
 				udp: map[netip.AddrPort]*udpFlow{source: flow}, tokens: map[uint64]*udpFlow{cookie: flow},
 				udpContext: ctx, flowLimit: 2, packets: make(chan datagram, 1),
@@ -246,6 +248,43 @@ func TestUDPTokenLifetime(t *testing.T) {
 				t.Fatal("backend cancellation was not visible to its holders")
 			}
 		})
+	}
+}
+
+func TestClockJumpCaptureActivityExpiry(t *testing.T) {
+	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reservation.Close()
+	now := time.Now()
+	source := netip.MustParseAddrPort("192.0.2.1:53000")
+	key := flowKey{source, netip.MustParseAddrPort("198.51.100.1:443")}
+	alias := reservation.Addr().(*net.TCPAddr).AddrPort()
+	tcp := &tcpFlow{key: key, alias: alias, reservation: reservation}
+	tcp.touch(now)
+	udp := &udpFlow{source: source, cookie: 1, seen: monotime.Tick(now)}
+	g := Capture{
+		tcp: map[flowKey]*tcpFlow{key: tcp}, reverse: map[netip.AddrPort]*tcpFlow{alias: tcp},
+		udp: map[netip.AddrPort]*udpFlow{source: udp}, tokens: map[uint64]*udpFlow{1: udp},
+	}
+	g.reapFlows(now.Add(59 * time.Second))
+	if len(g.udp) != 1 || len(g.tcp) != 1 {
+		t.Fatal("activity reaped before either deadline")
+	}
+	g.reapFlows(now.Add(61 * time.Second))
+	if len(g.udp) != 0 || len(g.tokens) != 0 || len(g.tcp) != 1 {
+		t.Fatal("only the idle UDP token should have expired")
+	}
+	tcp.touch(now.Add(4 * time.Minute))
+	tcp.touch(now.Add(time.Minute))
+	g.reapFlows(now.Add(301 * time.Second))
+	if len(g.tcp) != 1 {
+		t.Fatal("an older activity sample replaced the current TCP activity")
+	}
+	g.reapFlows(now.Add(541 * time.Second))
+	if len(g.tcp) != 0 || len(g.reverse) != 0 {
+		t.Fatal("truly idle TCP mapping survived")
 	}
 }
 

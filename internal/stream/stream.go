@@ -5,8 +5,9 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"proxy.local/m0/internal/monotime"
 )
 
 type Conn interface {
@@ -35,25 +36,7 @@ var (
 )
 
 func Relay(client, server Conn, idle time.Duration) error {
-	var touch func()
-	if idle > 0 {
-		throttle := min(time.Second, idle/4)
-		var lastTouch atomic.Int64
-		touch = func() {
-			now := time.Now()
-			nowNano := now.UnixNano()
-			prev := lastTouch.Load()
-			if prev != 0 && nowNano-prev < int64(throttle) {
-				return
-			}
-			if lastTouch.CompareAndSwap(prev, nowNano) {
-				deadline := now.Add(idle)
-				_ = client.SetDeadline(deadline)
-				_ = server.SetDeadline(deadline)
-			}
-		}
-		touch()
-	}
+	touch := relayDeadline(client, server, idle)
 	copyHalf := func(dst, src Conn) error {
 		handled, err := trySplice(dst, src, touch)
 		if !handled {
@@ -70,6 +53,21 @@ func Relay(client, server Conn, idle time.Duration) error {
 	go func() { done <- copyHalf(server, client) }()
 	err := copyHalf(client, server)
 	return errors.Join(err, <-done)
+}
+
+func relayDeadline(client, server Conn, idle time.Duration) func() {
+	if idle <= 0 {
+		return nil
+	}
+	activity := monotime.NewIdleDeadline(idle)
+	touch := func() {
+		if deadline, update := activity.Next(); update {
+			_ = client.SetDeadline(deadline)
+			_ = server.SetDeadline(deadline)
+		}
+	}
+	touch()
+	return touch
 }
 
 // copyAdaptive copies from src to dst using a small pooled buffer while idle or transferring
