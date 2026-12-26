@@ -13,6 +13,7 @@ import (
 	"github.com/miekg/dns"
 	"google.golang.org/protobuf/encoding/protowire"
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/testnet"
 )
 
 func serveFixture(t *testing.T, server *dns.Server) {
@@ -70,13 +71,13 @@ func geositeFixture(t *testing.T) string {
 }
 
 func TestDNSPolicyWireAndCache(t *testing.T) {
-	t.Run("IPv4", func(t *testing.T) { testDNSPolicy(t, "127.0.0.1:0") })
+	t.Run("IPv4", func(t *testing.T) { testDNSPolicy(t, netip.MustParseAddr("127.0.0.1")) })
 	if os.Getenv("PROXY_TEST_IPV6") == "1" {
-		t.Run("IPv6", func(t *testing.T) { testDNSPolicy(t, "[::1]:0") })
+		t.Run("IPv6", func(t *testing.T) { testDNSPolicy(t, netip.IPv6Loopback()) })
 	}
 }
 
-func testDNSPolicy(t *testing.T, bind string) {
+func testDNSPolicy(t *testing.T, ip netip.Addr) {
 	var regionalCalls, defaultCalls atomic.Uint64
 	regional := udpFixture(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		regionalCalls.Add(1)
@@ -107,28 +108,34 @@ func testDNSPolicy(t *testing.T, bind string) {
 		}
 		w.WriteMsg(answer)
 	}))
-	socket, err := net.Listen("tcp", bind)
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := socket.Addr().(*net.TCPAddr).AddrPort()
-	socket.Close()
-	e, err := New(config.DNS{Enabled: true, Listen: []netip.AddrPort{address}, GeoSiteFile: geositeFixture(t),
+	cfg := config.DNS{Enabled: true, GeoSiteFile: geositeFixture(t),
 		Timeout: time.Second, Cache: config.DNSCache{Enabled: true, MaxEntries: 16}, Fallback: "fallback",
 		Upstreams: map[string]config.DNSUpstream{
 			"regional": {Type: "udp", Address: regional.String()},
 			"default":  {Type: "tcp", Address: primary.String()},
 			"fallback": {Type: "udp", Address: fallback.String()},
 		}, Rules: []config.DNSRule{{GeoSite: "local", Upstream: "regional"}, {Upstream: "default"}},
-	}, net.Dialer{})
+	}
+	var e *Engine
+	var servers *Servers
+	address, err := testnet.StartTCPUDP(ip, func(address netip.AddrPort) error {
+		cfg.Listen = []netip.AddrPort{address}
+		engine, err := New(cfg, net.Dialer{})
+		if err != nil {
+			return err
+		}
+		started, err := engine.Start()
+		if err != nil {
+			engine.Close()
+			return err
+		}
+		e, servers = engine, started
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	servers, err := e.Start()
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer servers.Close()
 	for _, name := range []string{"lab.test.", "a.LAB.test.", "full.test.", "a-key-lab.other.", "rx3.test."} {
 		if e.policy(name) != "regional" {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/miekg/dns"
 	"proxy.local/m0/internal/dnsengine"
 	"proxy.local/m0/internal/ipc"
+	"proxy.local/m0/internal/testnet"
 )
 
 func TestManagementLifecycle(t *testing.T) {
@@ -96,14 +98,8 @@ func TestStandaloneDNSControl(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("DNS upstream did not start")
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().(*net.TCPAddr).AddrPort()
-	listener.Close()
 	configPath := filepath.Join(t.TempDir(), "proxy.yaml")
-	if err := os.WriteFile(configPath, fmt.Appendf(nil, `version: 1
+	const configTemplate = `version: 1
 outbounds:
   direct:
     type: direct
@@ -120,18 +116,15 @@ dns:
       address: "%s"
   rules:
     - upstream: lab
-`, address, upstream.LocalAddr()), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := Check(configPath); err != nil {
-		t.Fatal(err)
-	}
+`
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	directory := filepath.Join(t.TempDir(), "run")
-	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, configPath, directory) }()
+	var done <-chan error
 	defer func() {
 		cancel()
+		if done == nil {
+			return
+		}
 		select {
 		case err := <-done:
 			if err != nil {
@@ -141,6 +134,33 @@ dns:
 			t.Error("service did not stop")
 		}
 	}()
+	address, err := testnet.StartTCPUDP(netip.MustParseAddr("127.0.0.1"), func(address netip.AddrPort) error {
+		if err := os.WriteFile(configPath, fmt.Appendf(nil, configTemplate, address, upstream.LocalAddr()), 0600); err != nil {
+			return err
+		}
+		if err := Check(configPath); err != nil {
+			return err
+		}
+		ready := make(chan struct{})
+		exited := make(chan error, 1)
+		done = exited
+		go func() { exited <- ServeReady(ctx, configPath, directory, func() { close(ready) }) }()
+		select {
+		case <-ready:
+			return nil
+		case err := <-exited:
+			done = nil
+			if err == nil {
+				return errors.New("DNS service exited before readiness")
+			}
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for {
 		attempt, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 		_, err := ipc.Call(attempt, directory, "dns-status")
