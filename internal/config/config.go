@@ -30,6 +30,7 @@ type Config struct {
 	Geo       Geo                 `yaml:"geo"`
 	Service   Service             `yaml:"service"`
 	Web       Web                 `yaml:"web"`
+	Stats     Stats               `yaml:"stats"`
 	Update    Update              `yaml:"update"`
 }
 
@@ -257,6 +258,13 @@ func decodeConfig(path string, data []byte) (Config, error) {
 		Capture: Capture{Mode: "off", IPv4: true, IPv6: true, Port: 15080},
 		DNS:     DNS{Listen: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:15353"), netip.MustParseAddrPort("[::1]:15353")}, Timeout: 4 * time.Second, Cache: DNSCache{Enabled: true, MaxEntries: 4096, Algorithm: "arc", NegativeTTL: 60 * time.Second, Stale: DNSCacheStale{StaleTTL: 24 * time.Hour, ServeTTL: 5 * time.Second}, Persist: DNSCachePersist{File: "data/dns_cache.dat", SyncInterval: time.Hour}}},
 		Geo:     Geo{GeoIP: DataSource{URL: DefaultGeoIPURL}, GeoSite: DataSource{URL: DefaultGeoSiteURL}},
+		Stats: Stats{
+			Persist: StatsPersist{
+				File:          DefaultStatsPersistFile,
+				RetentionDays: DefaultStatsPersistRetentionDays,
+				SyncInterval:  DefaultStatsPersistSyncInterval,
+			},
+		},
 		Update:  Update{Repo: DefaultUpdateRepo, Channel: DefaultUpdateChannel},
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
@@ -306,6 +314,7 @@ func decodeConfig(path string, data []byte) (Config, error) {
 		cfg.Routing.GeoIPDB = filepath.Join(filepath.Dir(path), cfg.Routing.GeoIPDB)
 	}
 	cfg.DNS.resolvePaths(filepath.Dir(path))
+	cfg.Stats.resolvePaths(filepath.Dir(path))
 	if cfg.Web.Listen != "" {
 		cfg.Web.Enabled = true
 	} else if cfg.Web.Enabled {
@@ -513,6 +522,9 @@ func (c *Config) validate() error {
 		}
 	}
 	if err := c.Geo.validate(); err != nil {
+		return err
+	}
+	if err := c.Stats.validate(); err != nil {
 		return err
 	}
 	return c.Update.validate()
