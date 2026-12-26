@@ -27,13 +27,15 @@ type windowsBackend interface {
 }
 
 type Guard struct {
-	mu      sync.RWMutex
-	backend windowsBackend
-	changed chan struct{}
-	stop    chan struct{}
-	done    chan struct{}
-	once    sync.Once
-	err     error
+	mu             sync.RWMutex
+	backend        windowsBackend
+	completedDrops uint64
+	dropsErr       error
+	changed        chan struct{}
+	stop           chan struct{}
+	done           chan struct{}
+	once           sync.Once
+	err            error
 }
 
 func startWindowsGuard(c config.Capture, resolver *net.Resolver, upstreams ...map[string]config.Outbound) (*Guard, error) {
@@ -62,8 +64,7 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 	defer close(g.done)
 	defer func() {
 		if backend != nil {
-			g.err = errors.Join(g.err, backend.Close())
-			g.publish(nil)
+			g.err = errors.Join(g.err, g.retire(backend))
 		}
 	}()
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -100,9 +101,8 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 				g.err = err
 				return
 			}
-			g.err = backend.Close()
+			g.err = g.retire(backend)
 			backend = nil
-			g.publish(nil)
 			if g.err != nil {
 				return
 			}
@@ -114,9 +114,29 @@ func (g *Guard) run(start func() (windowsBackend, error), backend windowsBackend
 func (g *Guard) publish(backend windowsBackend) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.publishLocked(backend)
+}
+
+func (g *Guard) publishLocked(backend windowsBackend) {
 	g.backend = backend
 	close(g.changed)
 	g.changed = make(chan struct{})
+}
+
+func (g *Guard) retire(backend windowsBackend) error {
+	err := backend.Close()
+	drops, dropsErr := backend.UDPDrops()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.backend == backend {
+		if dropsErr != nil {
+			g.dropsErr = errors.Join(g.dropsErr, dropsErr)
+		} else {
+			g.completedDrops += drops
+		}
+		g.publishLocked(nil)
+	}
+	return err
 }
 
 func (g *Guard) snapshot() (windowsBackend, <-chan struct{}) {
@@ -178,11 +198,16 @@ func (g *Guard) acquireUDP(peer netip.AddrPort) (*UDPFlow, error) {
 }
 
 func (g *Guard) udpDrops() (uint64, error) {
-	backend, _ := g.snapshot()
-	if backend == nil {
-		return 0, nil
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.backend == nil || g.dropsErr != nil {
+		return g.completedDrops, g.dropsErr
 	}
-	return backend.UDPDrops()
+	drops, err := g.backend.UDPDrops()
+	if err != nil {
+		return g.completedDrops, err
+	}
+	return g.completedDrops + drops, nil
 }
 
 type ownedPacketBackend interface {

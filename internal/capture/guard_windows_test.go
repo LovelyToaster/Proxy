@@ -90,7 +90,8 @@ func (b *testWindowsBackend) Close() error {
 	return nil
 }
 
-func (b *testWindowsBackend) Done() <-chan struct{} { return b.done }
+func (b *testWindowsBackend) Done() <-chan struct{}     { return b.done }
+func (b *testWindowsBackend) UDPDrops() (uint64, error) { return 0, nil }
 
 func TestWindowsGuardWaitsAndRecovers(t *testing.T) {
 	var ready atomic.Bool
@@ -179,7 +180,8 @@ func (b *testOwnedWindowsBackend) Close() error {
 	return nil
 }
 
-func (b *testOwnedWindowsBackend) Done() <-chan struct{} { return b.done }
+func (b *testOwnedWindowsBackend) Done() <-chan struct{}     { return b.done }
+func (b *testOwnedWindowsBackend) UDPDrops() (uint64, error) { return 0, nil }
 
 func (b *testOwnedWindowsBackend) ReadOwnedPacket() (packetbuf.Buffer, netip.AddrPort, netip.AddrPort, error) {
 	p, ok := <-b.packets
@@ -208,8 +210,9 @@ type testLegacyReadOnlyBackend struct {
 	once    sync.Once
 }
 
-func (b *testLegacyReadOnlyBackend) CheckUpstreams() error { return nil }
-func (b *testLegacyReadOnlyBackend) Done() <-chan struct{} { return b.done }
+func (b *testLegacyReadOnlyBackend) CheckUpstreams() error     { return nil }
+func (b *testLegacyReadOnlyBackend) UDPDrops() (uint64, error) { return 0, nil }
+func (b *testLegacyReadOnlyBackend) Done() <-chan struct{}     { return b.done }
 func (b *testLegacyReadOnlyBackend) Close() error {
 	b.once.Do(func() { close(b.done); close(b.packets) })
 	return nil
@@ -220,6 +223,113 @@ func (b *testLegacyReadOnlyBackend) ReadPacket(dst []byte) (int, netip.AddrPort,
 		return 0, netip.AddrPort{}, netip.AddrPort{}, net.ErrClosed
 	}
 	return copy(dst, p), netip.MustParseAddrPort("127.0.0.1:40000"), netip.MustParseAddrPort("198.51.100.1:443"), nil
+}
+
+type testGuardDropBackend struct {
+	windowsBackend
+	drops       atomic.Uint64
+	final       uint64
+	readErr     error
+	closing     chan struct{}
+	finishClose chan struct{}
+	closed      atomic.Int32
+	done        chan struct{}
+}
+
+func (b *testGuardDropBackend) CheckUpstreams() error { return nil }
+func (b *testGuardDropBackend) Done() <-chan struct{} { return b.done }
+
+func (b *testGuardDropBackend) UDPDrops() (uint64, error) { return b.drops.Load(), b.readErr }
+
+func (b *testGuardDropBackend) Close() error {
+	if b.closed.Add(1) == 1 {
+		if b.closing != nil {
+			close(b.closing)
+			<-b.finishClose
+		}
+		b.drops.Store(b.final)
+		close(b.done)
+	}
+	return nil
+}
+
+func TestGuardCumulativeDrops(t *testing.T) {
+	first := &testGuardDropBackend{final: 7, closing: make(chan struct{}), finishClose: make(chan struct{}), done: make(chan struct{})}
+	first.drops.Store(6)
+	guard := &Guard{backend: first, changed: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
+	check := func(want uint64) {
+		t.Helper()
+		if got, err := guard.udpDrops(); err != nil || got != want {
+			t.Fatalf("capture drops = %d, %v, want %d", got, err, want)
+		}
+	}
+	retired := make(chan error, 1)
+	go func() { retired <- guard.retire(first) }()
+	<-first.closing
+	check(6)
+	results := make(chan error, 1)
+	queryDone := make(chan struct{})
+	go func() {
+		var last uint64
+		for {
+			select {
+			case <-queryDone:
+				results <- nil
+				return
+			default:
+				got, err := guard.udpDrops()
+				if err != nil || got < last {
+					results <- errors.New("capture drops decreased during backend change")
+					return
+				}
+				last = got
+			}
+		}
+	}()
+	defer func() {
+		close(queryDone)
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}()
+	close(first.finishClose)
+	if err := <-retired; err != nil {
+		t.Fatal(err)
+	}
+	check(7)
+	if guard.State() != StateWaitingUpstream {
+		t.Fatal("retired backend was still published")
+	}
+	next := &testGuardDropBackend{final: 2, done: make(chan struct{})}
+	next.drops.Store(2)
+	guard.publish(next)
+	check(9)
+	go guard.run(nil, next)
+	if err := guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard.Close(); err != nil || next.closed.Load() != 1 {
+		t.Fatalf("repeated close = %v, backend closed %d times", err, next.closed.Load())
+	}
+	check(9)
+	fresh := &Guard{}
+	if got, err := fresh.udpDrops(); got != 0 || err != nil {
+		t.Fatalf("new guard inherited drops: %d, %v", got, err)
+	}
+}
+
+func TestGuardCumulativeReadFailure(t *testing.T) {
+	badRead := errors.New("capture counter read failed")
+	backend := &testGuardDropBackend{readErr: badRead, done: make(chan struct{})}
+	g := Guard{backend: backend, completedDrops: 7, changed: make(chan struct{})}
+	if got, err := g.udpDrops(); got != 7 || !errors.Is(err, badRead) {
+		t.Fatalf("active fault = %d, %v", got, err)
+	}
+	_ = g.retire(backend)
+	g.publish(&testGuardDropBackend{done: make(chan struct{})})
+	if got, err := g.udpDrops(); got != 7 || !errors.Is(err, badRead) {
+		t.Fatalf("retired fault = %d, %v", got, err)
+	}
 }
 
 func TestWindowsGuardOwnedHandoffSwapAndClose(t *testing.T) {

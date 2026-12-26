@@ -16,8 +16,24 @@ import (
 	"time"
 
 	"proxy.local/m0/internal/ipc"
+	"proxy.local/m0/internal/session"
 	"proxy.local/m0/internal/web"
 )
+
+func TestGuardCumulativeCaptureDropsInStatus(t *testing.T) {
+	s := &state{udp: session.NewUDP(nil)}
+	defer s.udp.Close()
+	for _, total := range []uint64{7, 7, 9} {
+		s.captureUDPDrops = func() (uint64, error) { return total, nil }
+		if got := s.udpStats().CaptureDropped; got == nil || *got != total {
+			t.Fatalf("capture drops = %v, want %d", got, total)
+		}
+	}
+	s.captureUDPDrops = func() (uint64, error) { return 9, errors.New("dropped counter unavailable") }
+	if got := s.udpStats().CaptureDropped; got != nil {
+		t.Fatalf("status published incomplete capture drops: %d", *got)
+	}
+}
 
 func TestStopAndStatusDuringGeoDownload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
