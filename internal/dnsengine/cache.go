@@ -144,9 +144,8 @@ func hasClientSpecificEDNS(opt *dns.OPT) bool {
 }
 
 func makeKey(policy string, query *dns.Msg) (cacheKey, bool) {
-	// Other flags and sections can affect the response. Treat client-specific
-	// options such as ECS as uncacheable, while ignoring stateless EDNS0 options
-	// (e.g. Padding, Cookie, Keepalive) and sharing non-DO queries.
+	// Cache DNS answers without OPT, so Padding, Cookie and Keepalive do not
+	// affect the answer key. ECS can change the answer and bypasses the cache.
 	if len(query.Answer) != 0 || len(query.Ns) != 0 || len(query.Extra) > 1 {
 		return cacheKey{}, false
 	}
@@ -172,6 +171,17 @@ func makeKey(policy string, query *dns.Msg) (cacheKey, bool) {
 	question := query.Question[0]
 	question.Name = dns.CanonicalName(question.Name)
 	return cacheKey{policy, question, flags}, true
+}
+
+func hasDNSCookie(query *dns.Msg) bool {
+	if opt := query.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			if option.Option() == dns.EDNS0COOKIE {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func cacheTTL(response *dns.Msg, qtype uint16, negativeTTL uint32) (uint32, putRejectReason) {

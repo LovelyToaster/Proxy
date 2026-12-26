@@ -166,6 +166,10 @@ func TestEngineMissSingleFlightAndMetrics(t *testing.T) {
 			defer wg.Done()
 			q := new(dns.Msg).SetQuestion("sf.example.com.", dns.TypeA)
 			q.Id = uint16(1000 + idx)
+			if idx%2 == 0 {
+				q.SetEdns0(uint16(512+idx*32), false)
+				q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_PADDING{Padding: make([]byte, idx)})
+			}
 			results[idx], _ = e.answer(q)
 		}(i)
 	}
@@ -197,6 +201,92 @@ func TestEngineMissSingleFlightAndMetrics(t *testing.T) {
 	st := e.Status()
 	if st.UncacheableQueries != 1 {
 		t.Fatalf("expected UncacheableQueries=1, got %d", st.UncacheableQueries)
+	}
+}
+
+func TestDNSCookieTransactionsAndAnswerCache(t *testing.T) {
+	cases := []struct {
+		cookie string
+		size   uint16
+		do     bool
+		ecs    bool
+	}{
+		{cookie: "1111111111111111", size: 512},
+		{cookie: "2222222222222222", size: 4096},
+		{size: 1232},
+		{cookie: "3333333333333333", size: 1232, do: true},
+		{cookie: "4444444444444444", size: 1232, ecs: true},
+	}
+	started := make(chan struct{}, len(cases))
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	engine := newTestEngine(&mockUpstream{fn: func(query *dns.Msg) (*dns.Msg, error) {
+		calls.Add(1)
+		started <- struct{}{}
+		<-gate
+		response := new(dns.Msg).SetReply(query)
+		rr, _ := dns.NewRR(query.Question[0].Name + " 60 IN A 192.0.2.8")
+		response.Answer = []dns.RR{rr}
+		response.Extra = query.Copy().Extra
+		return response, nil
+	}}, staleOptions{})
+	var wg sync.WaitGroup
+	var release sync.Once
+	finish := func() { release.Do(func() { close(gate) }); wg.Wait() }
+	defer finish()
+	query := func(id uint16, cookie string, size uint16, do bool, ecs bool) *dns.Msg {
+		q := new(dns.Msg).SetQuestion("cookie.example.com.", dns.TypeA)
+		q.Id = id
+		q.SetEdns0(size, do)
+		if cookie != "" {
+			q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: cookie})
+		}
+		if ecs {
+			q.IsEdns0().Option = append(q.IsEdns0().Option, &dns.EDNS0_SUBNET{
+				Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: net.IPv4(192, 0, 2, 0).To4(),
+			})
+		}
+		return q
+	}
+	responses := make([]*dns.Msg, len(cases))
+	for i, test := range cases {
+		q := query(uint16(i+1), test.cookie, test.size, test.do, test.ecs)
+		wg.Go(func() { responses[i], _ = engine.answer(q) })
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for range cases {
+		select {
+		case <-started:
+		case <-timer.C:
+			t.Fatalf("only %d transactions started, want %d distinct cache misses", calls.Load(), len(cases))
+		}
+	}
+	finish()
+	for i, response := range responses {
+		if response == nil || response.Id != uint16(i+1) || len(response.Answer) != 1 || response.IsEdns0() == nil {
+			t.Fatalf("transaction %d received %v", i, response)
+		}
+		var cookie string
+		for _, option := range response.IsEdns0().Option {
+			if item, ok := option.(*dns.EDNS0_COOKIE); ok {
+				cookie = item.Cookie
+			}
+		}
+		if cookie != cases[i].cookie {
+			t.Fatalf("transaction %d received Cookie %q, want %q", i, cookie, cases[i].cookie)
+		}
+	}
+	for _, do := range []bool{false, true} {
+		for _, cookie := range []string{"", "5555555555555555"} {
+			response, outcome := engine.answer(query(40, cookie, 2048, do, false))
+			if outcome != outcomeFresh || response == nil || response.Id != 40 || len(response.Answer) != 1 || response.IsEdns0() != nil {
+				t.Fatalf("expected cached answer without OPT for DO=%t Cookie=%q: %v, outcome=%v", do, cookie, response, outcome)
+			}
+		}
+	}
+	if calls.Load() != int32(len(cases)) || engine.Status().UncacheableQueries != 1 {
+		t.Fatalf("upstream calls=%d uncacheable=%d", calls.Load(), engine.Status().UncacheableQueries)
 	}
 }
 

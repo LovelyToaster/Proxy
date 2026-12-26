@@ -572,7 +572,7 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 			e.refreshAsync(g, policy, key, up, fallbackName, fallUp)
 			return found, outcomeStale
 		}
-		v, _, _ := g.miss.Do(key.string(), func() (any, error) {
+		fetch := func() missResult {
 			response, fallback, err := e.exchangeWithFallback(policy, up, fallbackName, fallUp, query)
 			if err == nil && response.Rcode != dns.RcodeServerFailure && !fallback {
 				e.putCurrent(g, key, response)
@@ -580,9 +580,15 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 			if err == nil && logging.Default.Enabled(context.Background(), slog.LevelDebug) {
 				logging.Debugf("DNS resolved %s type=%s policy=%s fallback=%v rcode=%s", question.Name, dns.TypeToString[question.Qtype], policy, fallback, dns.RcodeToString[response.Rcode])
 			}
-			return missResult{response: response, err: err}, nil
-		})
-		res := v.(missResult)
+			return missResult{response: response, err: err}
+		}
+		var res missResult
+		if hasDNSCookie(query) {
+			res = fetch()
+		} else {
+			v, _, _ := g.miss.Do(key.string(), func() (any, error) { return fetch(), nil })
+			res = v.(missResult)
+		}
 		if res.err != nil {
 			e.failed.Add(1)
 			logging.Warnf("DNS upstream %s: %v", policy, res.err)
