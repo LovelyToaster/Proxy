@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-func TestTCPFlowLifetimeAccepted(t *testing.T) {
+func acceptTestTCP(t *testing.T) *net.TCPConn {
+	t.Helper()
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -21,13 +22,17 @@ func TestTCPFlowLifetimeAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { conn.Close() })
 	accepted, err := listener.AcceptTCP()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer accepted.Close()
+	t.Cleanup(func() { accepted.Close() })
+	return accepted
+}
 
+func TestTCPFlowLifetimeAccepted(t *testing.T) {
+	accepted := acceptTestTCP(t)
 	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -68,12 +73,108 @@ func TestTCPFlowLifetimeAccepted(t *testing.T) {
 		}
 	}
 	release()
-	g.reapFlows(now.Add(301 * time.Second))
+	g.reapFlows(time.Now().Add(301 * time.Second))
 	if len(g.tcp) != 0 || len(g.reverse) != 0 {
 		t.Fatal("released mapping was not reaped")
 	}
 	if err := reservation.Close(); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("reservation was still open: %v", err)
+	}
+}
+
+func TestTCPFlowReleaseTerminalPackets(t *testing.T) {
+	a := netip.MustParseAddrPort("192.0.2.1:54001")
+	b := netip.MustParseAddrPort("192.0.2.1:54002")
+	c := netip.MustParseAddrPort("192.0.2.1:54003")
+	target := netip.MustParseAddrPort("198.51.100.1:443")
+	proxy := netip.MustParseAddrPort("127.0.0.1:15090")
+	g := Capture{tcp: make(map[flowKey]*tcpFlow), reverse: make(map[netip.AddrPort]*tcpFlow), flowLimit: 2}
+	g.config.Scope, g.config.Port = "gateway", proxy.Port()
+	defer func() {
+		for _, f := range g.tcp {
+			g.removeTCPFlowLocked(f)
+		}
+	}()
+	in := func(src, dst netip.AddrPort, flags byte, wantRewritten, wantConsumed bool) {
+		t.Helper()
+		p := tcpTestPacket(t, src, dst, flags, 1)
+		var addr [10]uint64
+		if _, rewritten, consumed := g.redirectTCP(p, &addr, true); rewritten != wantRewritten || consumed != wantConsumed {
+			t.Fatalf("%s -> %s flags %#x: rewritten=%t consumed=%t", src, dst, flags, rewritten, consumed)
+		}
+	}
+	in(a, target, tcpFlagSYN, true, false)
+	in(b, target, tcpFlagSYN, true, false)
+	first, second := g.tcp[flowKey{a, target}], g.tcp[flowKey{b, target}]
+	in(a, target, tcpFlagFIN|tcpFlagACK, true, false)
+	g.reapFlows(time.Now().Add(tcpFlowDrain))
+	if !first.retireAt.IsZero() || len(g.tcp) != 2 {
+		t.Fatal("one-sided FIN retired a half-closed connection")
+	}
+	in(proxy, first.alias, tcpFlagACK, true, false)
+	in(proxy, first.alias, tcpFlagFIN|tcpFlagACK, true, false)
+	in(b, target, tcpFlagRST, true, false)
+	if first.retireAt.IsZero() || second.retireAt.IsZero() {
+		t.Fatal("both FINs and RST must start draining their mappings")
+	}
+	deadline := second.retireAt
+	in(b, target, tcpFlagRST, true, false)
+	if deadline != second.retireAt {
+		t.Fatal("repeated RST extended the drain period")
+	}
+	in(a, target, tcpFlagACK, true, false)
+	in(c, target, tcpFlagSYN, false, true)
+	g.reapFlows(first.retireAt.Add(-time.Nanosecond))
+	if len(g.tcp) != 2 || len(g.reverse) != 2 {
+		t.Fatal("mapping disappeared before its drain deadline")
+	}
+	g.reapFlows(deadline)
+	if len(g.tcp) != 0 || len(g.reverse) != 0 {
+		t.Fatal("terminated mappings occupied capacity beyond their drain deadline")
+	}
+	for _, f := range []*tcpFlow{first, second} {
+		if err := f.reservation.Close(); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("reservation remained open: %v", err)
+		}
+	}
+	in(c, target, tcpFlagSYN, true, false)
+}
+
+func TestTCPFlowReleaseTupleReuse(t *testing.T) {
+	accepted := acceptTestTCP(t)
+	alias := accepted.RemoteAddr().(*net.TCPAddr).AddrPort()
+	key := flowKey{netip.MustParseAddrPort("192.0.2.1:54001"), netip.MustParseAddrPort("198.51.100.1:443")}
+	reservation, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reservation.Close()
+	previous := &tcpFlow{key: key, alias: alias, sequence: 1, reservation: reservation}
+	g := Capture{tcp: map[flowKey]*tcpFlow{key: previous}, reverse: map[netip.AddrPort]*tcpFlow{alias: previous}, flowLimit: 1}
+	g.config.Scope, g.config.Port = "gateway", 15090
+	defer func() {
+		for _, f := range g.tcp {
+			g.removeTCPFlowLocked(f)
+		}
+	}()
+	_, _, release, err := g.AcquireTCP(accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := tcpTestPacket(t, key.source, key.target, tcpFlagSYN, 2)
+	var addr [10]uint64
+	if _, rewritten, consumed := g.redirectTCP(p, &addr, true); !rewritten || consumed {
+		t.Fatal("new SYN did not replace the old mapping")
+	}
+	current := g.tcp[key]
+	if current == nil || current == previous {
+		t.Fatal("reused tuple retained the old mapping identity")
+	}
+	release()
+	g.removeTCPFlowLocked(previous)
+	g.reapFlows(time.Now().Add(tcpFlowDrain))
+	if g.tcp[key] != current || g.reverse[current.alias] != current || !current.retireAt.IsZero() {
+		t.Fatal("old flow release interfered with the replacement")
 	}
 }
 

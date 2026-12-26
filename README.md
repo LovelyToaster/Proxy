@@ -226,7 +226,7 @@ dns:
 | `version` | `1` | 配置版本号 |
 | `log` | `info` | 日志输出级别：`debug`、`info`、`warn` 或 `error`（不区分大小写） |
 | `network.connect_timeout` | `10s` | 出站 TCP 建连超时时间 |
-| `network.idle_timeout` | `1h` | TCP 连接应用层空闲超时时间（`0s` 表示禁用硬超时，默认 `1h` 兼容移动端推送长连接）。WinDivert 为已接收的连接保留映射，直到服务结束该连接。 |
+| `network.idle_timeout` | `1h` | TCP 连接应用层空闲超时时间（`0s` 表示禁用硬超时，默认 `1h` 兼容移动端推送长连接）。WinDivert 为已接收的连接保留映射，连接结束后短暂保留映射以改写末尾报文。 |
 | `network.max_connections` | `1024` | 并发活动 TCP 连接上限（范围 `1`~`16384`） |
 | `network.udp_timeout` | `60s` | UDP 会话空闲回收超时时间（最高 `24h`） |
 | `network.max_udp_sessions` | `1024` | 并发活动 UDP 会话上限（范围 `1`~`16384`） |

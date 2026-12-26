@@ -23,6 +23,17 @@ import (
 )
 
 type flowKey struct{ source, target netip.AddrPort }
+
+const (
+	tcpFlagFIN   = 0x01
+	tcpFlagSYN   = 0x02
+	tcpFlagRST   = 0x04
+	tcpFlagACK   = 0x10
+	tcpFINClient = 1
+	tcpFINProxy  = 2
+	tcpFlowDrain = 4 * time.Second
+)
+
 type tcpFlow struct {
 	key         flowKey
 	alias       netip.AddrPort
@@ -33,6 +44,19 @@ type tcpFlow struct {
 	external    bool
 	accepted    bool // guarded by Capture.mu
 	held        bool // guarded by Capture.mu
+	fin         uint8
+	retireAt    time.Time
+}
+
+// observeClose is called under Capture.mu. Repeated terminal packets do not
+// extend the drain period, and a one-sided FIN keeps the other direction open.
+func (f *tcpFlow) observeClose(flags byte, direction uint8, now time.Time) {
+	if flags&tcpFlagFIN != 0 {
+		f.fin |= direction
+	}
+	if f.retireAt.IsZero() && (flags&tcpFlagRST != 0 || f.fin == tcpFINClient|tcpFINProxy) {
+		f.retireAt = now.Add(tcpFlowDrain)
+	}
 }
 
 func (f *tcpFlow) touch(nowUnixNano int64) {
@@ -273,7 +297,7 @@ func (g *Capture) Close() error {
 		}
 		g.mu.Lock()
 		for _, flow := range g.tcp {
-			flow.reservation.Close()
+			g.removeTCPFlowLocked(flow)
 		}
 		g.tcp = nil
 		g.reverse = nil
@@ -551,6 +575,7 @@ func loopback(ip netip.Addr) netip.Addr {
 }
 
 func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (bool, bool, bool) {
+	flags := p.data[p.offset+13]
 	if p.source.Port() == g.config.Port {
 		g.mu.RLock()
 		flow := g.reverse[p.target]
@@ -560,7 +585,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 		}
 		target, source, addr, isExternal := flow.key.target, flow.key.source, flow.address, flow.external
 		g.mu.RUnlock()
-		flow.touch(time.Now().UnixNano())
+		g.touchTCP(flow, flags, tcpFINProxy)
 		needsCsum := !p.rewriteTCPIncremental(target, source)
 		if isExternal {
 			*address = externalReplyAddress(source.Addr().Is6())
@@ -570,7 +595,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 		return needsCsum, true, false
 	}
 	key := flowKey{p.source, p.target}
-	syn := p.data[p.offset+13]&0x12 == 0x02
+	syn := flags&(tcpFlagSYN|tcpFlagACK|tcpFlagFIN|tcpFlagRST) == tcpFlagSYN
 	sequence := binary.BigEndian.Uint32(p.data[p.offset+4:])
 
 	g.mu.RLock()
@@ -578,7 +603,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 	if flow != nil && !(syn && flow.sequence != sequence) {
 		alias, addr, isExternal := flow.alias, flow.address, flow.external
 		g.mu.RUnlock()
-		flow.touch(time.Now().UnixNano())
+		g.touchTCP(flow, flags, tcpFINClient)
 		local := loopback(p.target.Addr())
 		if isExternal {
 			*address = loopbackInjectAddress(p.target.Addr().Is6(), g.loopbackIfIdx)
@@ -604,9 +629,7 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 	defer g.mu.Unlock()
 	flow = g.tcp[key]
 	if flow != nil && syn && flow.sequence != sequence {
-		delete(g.reverse, flow.alias)
-		delete(g.tcp, key)
-		flow.reservation.Close()
+		g.removeTCPFlowLocked(flow)
 		flow = nil
 	}
 	if flow == nil {
@@ -637,7 +660,9 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 		flow.seen.Store(time.Now().UnixNano())
 		g.tcp[key], g.reverse[alias] = flow, flow
 	}
-	flow.touch(time.Now().UnixNano())
+	now := time.Now()
+	flow.touch(now.UnixNano())
+	flow.observeClose(flags, tcpFINClient, now)
 	local := loopback(p.target.Addr())
 	if flow.external {
 		*address = loopbackInjectAddress(p.target.Addr().Is6(), g.loopbackIfIdx)
@@ -647,6 +672,29 @@ func (g *Capture) redirectTCP(p packet, address *[10]uint64, external bool) (boo
 	}
 	needsCsum := !p.rewriteTCPIncremental(flow.alias, netip.AddrPortFrom(local, g.config.Port))
 	return needsCsum, true, false
+}
+
+func (g *Capture) touchTCP(flow *tcpFlow, flags byte, direction uint8) {
+	now := time.Now()
+	flow.touch(now.UnixNano())
+	if flags&(tcpFlagFIN|tcpFlagRST) != 0 {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.tcp[flow.key] == flow {
+			flow.observeClose(flags, direction, now)
+		}
+	}
+}
+
+func (g *Capture) removeTCPFlowLocked(flow *tcpFlow) {
+	if g.tcp[flow.key] != flow {
+		return
+	}
+	delete(g.tcp, flow.key)
+	if g.reverse[flow.alias] == flow {
+		delete(g.reverse, flow.alias)
+	}
+	flow.reservation.Close()
 }
 
 func (g *Capture) selected(p packet) bool {
@@ -729,7 +777,7 @@ func (g *Capture) AcquireTCP(conn *net.TCPConn) (target, source netip.AddrPort, 
 		defer g.mu.Unlock()
 		if g.tcp[flow.key] == flow && g.reverse[peer] == flow && flow.held {
 			flow.held = false
-			flow.touch(time.Now().UnixNano())
+			flow.retireAt = time.Now().Add(tcpFlowDrain)
 		}
 	}, nil
 }
@@ -880,11 +928,16 @@ func (g *Capture) reap() {
 func (g *Capture) reapFlows(now time.Time) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for key, flow := range g.tcp {
-		if !flow.held && now.Sub(time.Unix(0, flow.seen.Load())) > 5*time.Minute {
-			delete(g.tcp, key)
-			delete(g.reverse, flow.alias)
-			flow.reservation.Close()
+	for _, flow := range g.tcp {
+		if flow.held {
+			continue
+		}
+		if !flow.retireAt.IsZero() {
+			if !now.Before(flow.retireAt) {
+				g.removeTCPFlowLocked(flow)
+			}
+		} else if now.Sub(time.Unix(0, flow.seen.Load())) > 5*time.Minute {
+			g.removeTCPFlowLocked(flow)
 		}
 	}
 	for key, flow := range g.udp {
