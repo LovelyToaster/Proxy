@@ -91,7 +91,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 规则按配置顺序依次匹配：`cidr`（IP 或网段）、`geoip`（国家代码库）、`port`（目标端口）、`network`（协议类型）。
 - 未命中的流量由末尾未设条件的默认规则处理。
-- 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
+- 热重载（`proxy reload`）不中断已建立的连接，新发起的连接应用新规则。每次重载都会读取配置文件。路径和内容均未变化时复用已验证的 YAML 解析结果，仍会重新加载路由与 Geo 数据、更新 DNS 策略并递增配置版本。变更 `web.enabled`、启用中的 `web.listen`、`capture`、`listeners`、`dns.enabled`、`dns.listen`、`stats.enabled`、`stats.persist.enabled`、`stats.persist.file` 或 `service.status_group` 时，重载会提示字段并保留当前配置，需执行 `proxy restart`。
 - UDP 发送队列按缓冲区容量分档（64 B–65536 B，与 Windows WinDivert 捕获队列和回包构造共用 `internal/packetbuf` 分级池），直连与代理共享 8 MiB 预算，含正在发送的包。Windows 捕获路径通过自有缓冲移交至会话发送队列减少用户态载荷拷贝，Linux TPROXY 与显式监听保留单次拷入发送池；双平台 SOCKS5 UDP 出站在同档位余量足够（IPv4 10 B / IPv6 22 B）时原地封装，不越档扩容、余量不足自动回退。接收缓冲、空闲池和其他运行时内存另计。`proxy status --json` 的 `udp` 对象提供 `pending_bytes`、`pending_limit` 和 `budget_dropped`。队列超预算丢包已包含在用户态总丢包数中。内核和捕获层各自计数，支持时提供相应字段。
 - TCP 中继在 Linux 对直连 `*net.TCPConn` 优先使用 `splice` 零拷贝，其余用户态复制路径（含 Windows 全部连接与 HTTP 预读连接）采用按需升档的池化缓冲（空闲/小包保持 `4 KiB`，突发读满时按需借用 `128 KiB`，回落小包即归还池中），兼顾高吞吐与低空闲内存占用；UDP 分流在配置启动、热重载与 Geo 更新时按可达 UDP 规则分析依赖（跳过 TCP 专有规则并在首条无条件适用规则处停止）并同代预建只读出站模板：仅固定出站时直接返回快照模板（不分配二级缓存），仅依赖 IP（CIDR/GeoIP/private）或仅依赖端口时分别按规范化 IP（保留 IPv6 区域）或目标端口简化缓存键（未命中、会话与日志始终使用真实目标），其余混合规则保留完整目标键；每个监听协程独享最近键一级缓存，并在可达规则达到 8 条或存在真实 GeoIP 数据库匹配时按需启用 256 组双槽二级缓存（快照切换即失效）。上述优化均无需新增配置项。
 - UDP 热重载按当前规则决定直连或代理。已有 SOCKS5 会话匹配同一流且仍走代理时，会沿用建立时的代理，回收后重建或新流使用当前配置。全局和网关接管的上游地址与防回环规则变化仍须重启。
@@ -268,6 +268,11 @@ dns:
 | `update.channel` | `stable` | 默认更新通道：`stable` 或 `prerelease` |
 | `web.enabled` | `false` | 是否启用内置 Web 状态控制台 |
 | `web.listen` | `127.0.0.1:9100` | Web 控制台监听地址（启用 `web.enabled` 时默认） |
+| `stats.enabled` | `true` | 是否启用历史统计聚合（按 5 分钟聚合，不统计流量字节） |
+| `stats.persist.enabled` | `true` | 是否启用统计数据本地持久化 |
+| `stats.persist.file` | `data/stats.dat` | 统计数据持久化文件路径（相对于配置文件目录） |
+| `stats.persist.retention_days` | `7` | 历史统计滚动保留天数（范围 `1`~`30`） |
+| `stats.persist.sync_interval` | `1h` | 定期保存间隔（`0s` 仅在正常退出时保存，范围 `0s`~`24h`） |
 
 ## 命令行（CLI）参考
 
@@ -316,6 +321,7 @@ dns:
 | 命令 | 参数与选项 | 说明 |
 |---|---|---|
 | `proxy status` | `--json` | 查看运行时状态、连接数与丢包统计 |
+| `proxy stats` | `--range 1h\|24h\|7d\|session` `--json` | 查看滚动历史统计与本次运行汇总（含异常分类） |
 | `proxy logs` | `-f, --follow` | 查看并跟踪内存日志缓冲区 |
 | `proxy connections list` | `--json` | 列出当前活动连接 |
 
@@ -345,11 +351,11 @@ Windows 上若 `WinDivertOpen` 报找不到文件，检查 `proxy.exe` 同目录
 - 实时查看当前驱动/模式、活动连接（含还原后的真实源地址）与 UDP 会话统计；
 - 查看 DNS 命中率、缓存条目数、累计平均处理延迟（总体及过期缓存命中、有效缓存命中、上游查询、查询失败各分类耗时，按 `µs`/`ms`/`s` 自适应展示）、各上游请求分布及细分未命中原因（`uncacheable_queries`、`uncacheable_responses`、`negative_no_soa`、`system_bypass`）；
 - 查看分级滚动内存日志（支持关键词搜索与按级别筛选），并支持在页面中**临时切换运行期日志级别**（如临时开启 `debug` 排查 TCP/UDP 分流与 DNS 解析路径）；临时调整仅在当前运行期生效，不回写配置文件，点击“恢复默认”、执行重载配置（`Reload`）或重启服务后将自动恢复为配置默认级别；
-- 默认进入「总览」，查看 TCP 活跃连接/上限与总失败次数、UDP 活跃会话与总丢包、DNS 命中分布与连接表。侧栏可进入「性能」「异常」及「日志」。
-- 「性能」展示 Proxy 进程 CPU 占用率、常驻内存、Go 堆使用量与协程数。CPU 按整机逻辑处理器总容量为 100% 计算，常驻内存已包含 Go 堆的驻留部分。后端启动后每 2 秒持续采样并保留最近 5 分钟历史，打开页面即可直接查看近期趋势，服务重启后重新绘制。
-- 「异常」展示 TCP 拒绝和故障分类、UDP 丢包和收发错误、DNS 查询失败，以及 UDP 发送队列的实时用量与预算。计数从本次服务启动时累计，热重载保留，重启重新计数。CLI 可用 `proxy status --json` 查看 TCP/UDP 分类，DNS 失败计数可用 `proxy dns status --json` 查看。
-- 数据页每 2 秒刷新当前可见页面，支持手动刷新、配置重载和清空 DNS 缓存。刷新失败时保留上次成功数据并标明过期时间。状态接口为 `GET /api/overview`、`GET /api/performance` 和 `GET /api/errors`，共用控制台监听地址。
-- 验证可运行 `go test ./internal/dnsengine ./internal/session ./internal/core ./internal/web` 和 `node --test internal/web/overview.test.cjs`。透明接管仍需在对应系统上执行平台验收。
+- 默认进入「总览」，实时展示当前驱动/范围、TCP 活跃连接与连接表、UDP 活跃会话及 DNS 缓存条目数；其余累计指标（TCP 总失败、UDP 总丢包、出站分流（含 TCP 连接与 UDP 会话）、DNS 命中率/延迟/上游分流与查询分布）直接读取「统计」引擎的近 24 小时滚动数据，重启后仍连续保留并与「统计」页保持一致。侧栏可进入「统计」「性能」及「日志」（旧书签 `#errors` 自动跳转至「统计」）。
+- 「统计」合并展示历史统计与异常分类（不含流量字节统计），支持切换「近 1 小时」「近 24 小时」「近 7 天」及「本次运行」。前三个时段基于本地默认 7 天滚动保存的数据，跨重启连续展示；「本次运行」汇总自启动持续累计（热重载保留、重启重算，趋势图最多显示近 7 天）。页面包含连接/会话与 DNS 趋势、异常与丢包趋势、出站分流与质量（汇总拨号/转发与按会话去重的 UDP 异常）、协议/IP 版本分布与直连 IPv6 回退 IPv4、DNS 上游延迟与未进入缓存原因，以及 TCP/UDP/DNS 异常明细和 UDP 实时发送队列。CLI 可用 `proxy stats --range 24h --json` 查看同类统计，`proxy status --json` 与 `proxy dns status --json` 仍保持原有输出。
+- 「性能」展示 Proxy 进程 CPU 占用率、常驻内存、Go 堆使用量与协程数。CPU 按整机逻辑处理器总容量为 100% 计算，常驻内存已包含 Go 堆的驻留部分。后端启动后每 2 秒持续采样并保留最近 5 分钟历史，打开页面即可直接查看近期趋势并支持鼠标悬停查看各采样点明细（常驻内存气泡同步展示 Go 堆使用量），服务重启后重新绘制。
+- 数据页每 2 秒刷新当前可见页面，支持手动刷新、配置重载和清空 DNS 缓存。刷新失败时保留上次成功数据并标明过期时间。状态接口为 `GET /api/overview`、`GET /api/stats?range=1h|24h|7d|session`、`GET /api/performance`（并保留 `GET /api/errors` 兼容接口），共用控制台监听地址。
+- 验证可运行 `go test ./internal/stats ./internal/dnsengine ./internal/session ./internal/core ./internal/web` 和 `node --test internal/web/overview.test.cjs`。透明接管仍需在对应系统上执行平台验收。
 
 ## 系统服务
 
