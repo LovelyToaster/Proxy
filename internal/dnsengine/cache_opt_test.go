@@ -304,8 +304,8 @@ func TestSystemUpstreamCachePolicyAcrossRestart(t *testing.T) {
 	}
 
 	sys1 := newSys()
-	p1 := sys1.cacheKeyPolicy("main", "example.com.")
-	p1Again := sys1.cacheKeyPolicy("main", "example.com.")
+	p1 := sys1.selectFor(t.Context(), "example.com.").cacheKeyPolicy("main")
+	p1Again := sys1.selectFor(t.Context(), "example.com.").cacheKeyPolicy("main")
 	if p1 == "main" || p1 != p1Again {
 		t.Fatalf("expected stable scoped policy, got %q and %q", p1, p1Again)
 	}
@@ -339,7 +339,7 @@ func TestSystemUpstreamCachePolicyAcrossRestart(t *testing.T) {
 	c2.restore(loaded, now)
 
 	sysRestartSame := newSys()
-	keySame, _ := makeKey(sysRestartSame.cacheKeyPolicy("main", "example.com."), req)
+	keySame, _ := makeKey(sysRestartSame.selectFor(t.Context(), "example.com.").cacheKeyPolicy("main"), req)
 	if _, state := c2.get(keySame, req, now); state != entryFresh {
 		t.Fatalf("expected fresh hit after restart on same DNS, got %v", state)
 	}
@@ -347,7 +347,7 @@ func TestSystemUpstreamCachePolicyAcrossRestart(t *testing.T) {
 	// Simulate restart on a DIFFERENT network: restored cache misses
 	currentDNS.Store("198.51.100.53:53")
 	sysRestartChanged := newSys()
-	keyChanged, _ := makeKey(sysRestartChanged.cacheKeyPolicy("main", "example.com."), req)
+	keyChanged, _ := makeKey(sysRestartChanged.selectFor(t.Context(), "example.com.").cacheKeyPolicy("main"), req)
 	if keyChanged == keySame {
 		t.Fatal("expected different cache key when system DNS changed")
 	}

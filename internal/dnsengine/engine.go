@@ -547,14 +547,19 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 	e.policyMu.RUnlock()
 
 	cachePolicy := policy
+	canReadCache, canRefresh := true, true
 	if sysUp, dynamic := up.(*systemUpstream); dynamic {
-		cachePolicy = sysUp.cacheKeyPolicy(policy, question.Name)
+		selected := sysUp.selectFor(context.Background(), question.Name)
+		cachePolicy = selected.cacheKeyPolicy(policy)
+		canReadCache = len(selected.targets) != 0
+		canRefresh = selected.err == nil
+		up = selected
 	}
 	key, cacheable := makeKey(cachePolicy, query)
 	if !cacheable {
 		e.uncacheableQueries.Add(1)
 	}
-	if cacheable && cache.capacity() > 0 {
+	if cacheable && canReadCache && cache.capacity() > 0 {
 		found, state := cache.get(key, query, time.Now())
 		if state == entryFresh {
 			e.hits.Add(1)
@@ -569,7 +574,9 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 			if logging.Default.Enabled(context.Background(), slog.LevelDebug) {
 				logging.Debugf("DNS stale hit %s type=%s policy=%s", question.Name, dns.TypeToString[question.Qtype], policy)
 			}
-			e.refreshAsync(g, policy, key, up, fallbackName, fallUp)
+			if canRefresh {
+				e.refreshAsync(g, policy, key, up, fallbackName, fallUp)
+			}
 			return found, outcomeStale
 		}
 		fetch := func() missResult {
@@ -583,7 +590,7 @@ func (e *Engine) answerCore(query *dns.Msg, expected *queryGeneration) (*dns.Msg
 			return missResult{response: response, err: err}
 		}
 		var res missResult
-		if hasDNSCookie(query) {
+		if !canRefresh || hasDNSCookie(query) {
 			res = fetch()
 		} else {
 			v, _, _ := g.miss.Do(key.string(), func() (any, error) { return fetch(), nil })

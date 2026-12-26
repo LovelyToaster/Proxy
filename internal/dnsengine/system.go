@@ -19,34 +19,45 @@ type systemUpstream struct {
 	servers   []systemdns.Server
 	refreshed time.Time
 	err       error
-	lastSig   string
 	listen    []netip.AddrPort
 	dialer    net.Dialer
 	timeout   time.Duration
 	discover  func(context.Context) ([]systemdns.Server, error)
 }
 
+type systemSelection struct {
+	*systemUpstream
+	targets []netip.AddrPort
+	err     error
+}
+
 func (s *systemUpstream) Address() string { return "system" }
 func (s *systemUpstream) Close() error    { return nil }
 
-func (s *systemUpstream) candidates(ctx context.Context, name string) ([]netip.AddrPort, error) {
+// selectFor retains the last successful rules for cache reads during discovery
+// failures. Each selection owns its address list and the error for this query.
+func (s *systemUpstream) selectFor(ctx context.Context, name string) systemSelection {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	selection := systemSelection{systemUpstream: s}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		selection.err = err
+		return selection
 	}
 	if time.Since(s.refreshed) >= 3*time.Second {
 		discover, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		servers, err := s.discover(discover)
 		cancel()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			selection.err = ctx.Err()
+			return selection
 		}
-		s.servers, s.err, s.refreshed = servers, err, time.Now()
+		if err == nil {
+			s.servers = servers
+		}
+		s.err, s.refreshed = err, time.Now()
 	}
-	if s.err != nil {
-		return nil, s.err
-	}
+	selection.err = s.err
 	targets := systemdns.Select(s.servers, name)
 	result := targets[:0]
 	for _, target := range targets {
@@ -61,33 +72,23 @@ func (s *systemUpstream) candidates(ctx context.Context, name string) ([]netip.A
 			result = append(result, target)
 		}
 	}
-	if len(result) == 0 {
-		return nil, errors.New("no usable system DNS upstream for this name")
+	selection.targets = result
+	if len(result) == 0 && selection.err == nil {
+		selection.err = errors.New("no usable system DNS upstream for this name")
 	}
-	return result, nil
+	return selection
 }
 
-func (s *systemUpstream) cacheKeyPolicy(base, name string) string {
-	targets, err := s.candidates(context.Background(), name)
-	if err == nil && len(targets) > 0 {
-		h := fnv.New64a()
-		for _, target := range targets {
-			_, _ = h.Write([]byte(target.String()))
-			_, _ = h.Write([]byte{0})
-		}
-		sig := fmt.Sprintf("%016x", h.Sum64())
-		s.mu.Lock()
-		s.lastSig = sig
-		s.mu.Unlock()
-		return base + "#" + sig
+func (s systemSelection) cacheKeyPolicy(base string) string {
+	if len(s.targets) == 0 {
+		return base
 	}
-	s.mu.Lock()
-	sig := s.lastSig
-	s.mu.Unlock()
-	if sig != "" {
-		return base + "#" + sig
+	h := fnv.New64a()
+	for _, target := range s.targets {
+		_, _ = h.Write([]byte(target.String()))
+		_, _ = h.Write([]byte{0})
 	}
-	return base
+	return fmt.Sprintf("%s#%016x", base, h.Sum64())
 }
 
 func (s *systemUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
@@ -97,14 +98,23 @@ func (s *systemUpstream) Exchange(q *dns.Msg) (*dns.Msg, error) {
 func (s *systemUpstream) ExchangeContext(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	targets, err := s.candidates(ctx, q.Question[0].Name)
-	if err != nil {
-		return nil, err
+	return s.selectFor(ctx, q.Question[0].Name).exchange(ctx, q)
+}
+
+func (s systemSelection) Exchange(q *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+	defer cancel()
+	return s.exchange(ctx, q)
+}
+
+func (s systemSelection) exchange(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	if s.err != nil {
+		return nil, s.err
 	}
 	var failures error
-	for i, target := range targets {
+	for i, target := range s.targets {
 		deadline, _ := ctx.Deadline()
-		budget := time.Until(deadline) / time.Duration(len(targets)-i)
+		budget := time.Until(deadline) / time.Duration(len(s.targets)-i)
 		if budget <= 0 {
 			break
 		}
