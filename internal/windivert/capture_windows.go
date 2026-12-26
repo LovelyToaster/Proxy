@@ -86,10 +86,8 @@ type Capture struct {
 	packetDrops        atomic.Uint64
 	unknownHeaders     sync.Map
 	exclusions         []string
-	upstreamEndpoints  []upstreamEndpoint
-	upstreamPIDMu      sync.Mutex
-	upstreamPIDExpires time.Time
-	upstreamPIDs       map[uint32]struct{}
+	upstreamCandidates upstreamBypass
+	upstreamPIDs       atomic.Pointer[upstreamOwners]
 	flowLimit          int
 	receivedBatches    atomic.Uint64
 	receivedPackets    atomic.Uint64
@@ -110,16 +108,21 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 		return nil, err
 	}
 	exclusions := append([]string(nil), c.ExcludeApplications...)
-	var endpoints []upstreamEndpoint
+	var bypass upstreamBypass
+	var owners upstreamOwners
 	limit := 256
 	if isHostScope(c.Scope) {
 		limit = 4096
 		if len(upstreamSets) > 0 {
-			discovered, err := upstreamExclusions(upstreamSets[0], resolver)
+			discovered, err := discoverUpstreamBypass(upstreamSets[0], resolver)
 			if err != nil {
 				return nil, err
 			}
-			endpoints = discovered
+			bypass = discovered
+			owners, err = bypass.owners(lookupEndpointPID, windows.GetCurrentProcessId())
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if c.Scope != "global" && c.Scope != "gateway" {
@@ -196,7 +199,10 @@ func StartCaptureResolved(c config.Capture, resolver *net.Resolver, upstreamSets
 		udp: make(map[netip.AddrPort]*udpFlow), tokens: make(map[uint64]*udpFlow), packets: make(chan datagram, 512),
 		done: make(chan struct{}), replyDone: make(chan struct{}), stop: make(chan struct{}), reaped: make(chan struct{})}
 	g.exclusions, g.flowLimit = exclusions, limit
-	g.upstreamEndpoints = endpoints
+	g.upstreamCandidates = bypass
+	if len(owners) > 0 {
+		g.upstreamPIDs.Store(&owners)
+	}
 	g.producersWG.Add(1)
 	go g.runHandle(g.handle, g.done, false, true)
 	go g.runHandle(g.replyHandle, g.replyDone, false, false)
@@ -222,16 +228,7 @@ func (g *Capture) Done() <-chan struct{}     { return g.done }
 func (g *Capture) UDPDrops() (uint64, error) { return g.drops.Load(), nil }
 
 func (g *Capture) CheckUpstreams() error {
-	for _, endpoint := range g.upstreamEndpoints {
-		pid := endpointPID(packet{source: endpoint.Address, protocol: endpoint.Protocol})
-		if pid == windows.GetCurrentProcessId() {
-			return fmt.Errorf("upstream %s points to this proxy process", endpoint.Address)
-		}
-		if pid == 0 {
-			return fmt.Errorf("%w: %s", ErrUpstreamUnavailable, endpoint.Address)
-		}
-	}
-	return nil
+	return g.refreshUpstreamOwners(lookupEndpointPID, windows.GetCurrentProcessId())
 }
 
 func (g *Capture) setErr(err error) {
@@ -680,23 +677,11 @@ func (g *Capture) selectedPacket(p packet, external bool) bool {
 }
 
 func (g *Capture) isUpstreamPID(pid uint32) bool {
-	if len(g.upstreamEndpoints) == 0 {
+	owners := g.upstreamPIDs.Load()
+	if owners == nil {
 		return false
 	}
-	now := time.Now()
-	g.upstreamPIDMu.Lock()
-	defer g.upstreamPIDMu.Unlock()
-	if g.upstreamPIDs == nil || !now.Before(g.upstreamPIDExpires) {
-		pids := make(map[uint32]struct{}, len(g.upstreamEndpoints))
-		for _, endpoint := range g.upstreamEndpoints {
-			if p := endpointPID(packet{source: endpoint.Address, protocol: endpoint.Protocol}); p != 0 {
-				pids[p] = struct{}{}
-			}
-		}
-		g.upstreamPIDs = pids
-		g.upstreamPIDExpires = now.Add(500 * time.Millisecond)
-	}
-	_, ok := g.upstreamPIDs[pid]
+	_, ok := (*owners)[pid]
 	return ok
 }
 

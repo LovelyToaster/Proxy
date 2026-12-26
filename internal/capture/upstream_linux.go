@@ -15,11 +15,12 @@ import (
 	"time"
 
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/outbound"
 )
 
 type linuxGuardInput struct {
 	Capture   config.Capture
-	Upstreams []netip.AddrPort
+	Upstreams []outbound.LocalUpstream
 }
 
 type upstreamGroup struct {
@@ -27,19 +28,13 @@ type upstreamGroup struct {
 	Inode uint64
 }
 
-func localUpstreamEndpoints(c config.Capture, resolver *net.Resolver, outbounds map[string]config.Outbound) ([]netip.AddrPort, error) {
+func localUpstreamEndpoints(c config.Capture, resolver *net.Resolver, outbounds map[string]config.Outbound) ([]outbound.LocalUpstream, error) {
 	if !isHostScope(c) || !capturesLocal(c) {
 		return nil, nil
 	}
-	addrs, err := net.InterfaceAddrs()
+	local, err := outbound.InterfaceAddresses()
 	if err != nil {
 		return nil, err
-	}
-	local := map[netip.Addr]bool{}
-	for _, addr := range addrs {
-		if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
-			local[prefix.Addr().Unmap()] = true
-		}
 	}
 	if resolver == nil {
 		d := Dialer(c)
@@ -49,48 +44,7 @@ func localUpstreamEndpoints(c config.Capture, resolver *net.Resolver, outbounds 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	var result []netip.AddrPort
-	for name, out := range outbounds {
-		if out.Type == "direct" {
-			continue
-		}
-		host, portText, err := net.SplitHostPort(out.Address)
-		if err != nil {
-			return nil, err
-		}
-		port, err := strconv.ParseUint(portText, 10, 16)
-		if err != nil || port == 0 {
-			return nil, fmt.Errorf("invalid upstream port: %s", name)
-		}
-		var ips []netip.Addr
-		if ip, err := netip.ParseAddr(host); err == nil {
-			ips = []netip.Addr{ip}
-		} else {
-			ips, err = resolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, fmt.Errorf("resolve upstream %s: %w", name, err)
-			}
-		}
-		var candidates []netip.AddrPort
-		remote := false
-		for _, ip := range ips {
-			ip = ip.Unmap().WithZone("")
-			if ip.IsLoopback() || local[ip] {
-				candidates = append(candidates, netip.AddrPortFrom(ip, uint16(port)))
-			} else {
-				remote = true
-			}
-		}
-		if remote && len(candidates) > 0 {
-			return nil, fmt.Errorf("upstream %s resolves to mixed local/remote addresses; use an explicit address", name)
-		}
-		for _, endpoint := range candidates {
-			if !slices.Contains(result, endpoint) {
-				result = append(result, endpoint)
-			}
-		}
-	}
-	return result, nil
+	return local.LocalUpstreams(ctx, resolver, outbounds, true)
 }
 
 func parseSocketGroups(output string, endpoint netip.AddrPort) ([]string, error) {
@@ -111,9 +65,12 @@ func parseSocketGroups(output string, endpoint netip.AddrPort) ([]string, error)
 		host = strings.Trim(host, "[]")
 		if host != "*" {
 			ip, err := netip.ParseAddr(host)
-			if err != nil || !ip.IsUnspecified() && ip.Unmap() != endpoint.Addr().Unmap() {
+			if err != nil || !ip.IsUnspecified() && ip.Unmap().WithZone("") != endpoint.Addr() {
 				continue
 			}
+		}
+		if endpoint.Addr().Is4() && slices.Contains(fields[5:], "v6only:1") {
+			continue
 		}
 		group := ""
 		for _, field := range fields[5:] {
@@ -144,8 +101,8 @@ func validateUpstreamGroup(path, self string) error {
 
 var errUpstreamUnavailable = errors.New("local upstream is not ready")
 
-func discoverUpstreamGroups(endpoints []netip.AddrPort) ([]upstreamGroup, error) {
-	if len(endpoints) == 0 {
+func discoverUpstreamGroups(upstreams []outbound.LocalUpstream) ([]upstreamGroup, error) {
+	if len(upstreams) == 0 {
 		return nil, nil
 	}
 	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
@@ -173,62 +130,83 @@ func discoverUpstreamGroups(endpoints []netip.AddrPort) ([]upstreamGroup, error)
 		}
 	}
 	outputs := map[bool]string{}
-	for _, endpoint := range endpoints {
-		family := endpoint.Addr().Is6()
-		if _, ok := outputs[family]; ok {
-			continue
+	readSockets := func(ipv6 bool) (string, error) {
+		if output, ok := outputs[ipv6]; ok {
+			return output, nil
 		}
 		flag := "-4"
-		if family {
+		if ipv6 {
 			flag = "-6"
 		}
-		data, err := command(ss, "", "-H", flag, "-lnt", "--cgroup")
+		data, err := command(ss, "", "-H", flag, "-lnt", "--cgroup", "-e")
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		outputs[family] = string(data)
+		outputs[ipv6] = string(data)
+		return outputs[ipv6], nil
 	}
-	var result []upstreamGroup
-	for _, endpoint := range endpoints {
-		paths, err := parseSocketGroups(outputs[endpoint.Addr().Is6()], endpoint)
-		if err != nil {
-			return nil, fmt.Errorf("upstream %s: %w", endpoint, err)
-		}
-		// A dual-stack wildcard may own an IPv4 listener as well.
-		if len(paths) == 0 && endpoint.Addr().Is4() {
-			if _, ok := outputs[true]; !ok {
-				data, err := command(ss, "", "-H", "-6", "-lnt", "--cgroup")
-				if err != nil {
-					return nil, err
-				}
-				outputs[true] = string(data)
-			}
-			paths, err = parseSocketGroups(outputs[true], endpoint)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(paths) != 1 {
-			return nil, fmt.Errorf("%w: %s must have exactly one identifiable listening cgroup", errUpstreamUnavailable, endpoint)
-		}
-		path := paths[0]
+	return selectUpstreamGroups(upstreams, readSockets, func(path string) (upstreamGroup, error) {
 		if err := validateUpstreamGroup(path, self); err != nil {
-			return nil, fmt.Errorf("upstream %s: %w", endpoint, err)
+			return upstreamGroup{}, err
 		}
 		info, err := os.Stat(filepath.Join("/sys/fs/cgroup", strings.TrimPrefix(path, "/")))
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %s listener cgroup disappeared: %v", errUpstreamUnavailable, endpoint, err)
+			return upstreamGroup{}, fmt.Errorf("%w: listener cgroup disappeared: %v", errUpstreamUnavailable, err)
 		}
 		if err != nil {
-			return nil, err
+			return upstreamGroup{}, err
 		}
-		group := upstreamGroup{path, info.Sys().(*syscall.Stat_t).Ino}
-		if !slices.Contains(result, group) {
-			result = append(result, group)
+		return upstreamGroup{path, info.Sys().(*syscall.Stat_t).Ino}, nil
+	})
+}
+
+func selectUpstreamGroups(upstreams []outbound.LocalUpstream, readSockets func(bool) (string, error), identify func(string) (upstreamGroup, error)) ([]upstreamGroup, error) {
+	var result []upstreamGroup
+	for _, upstream := range upstreams {
+		ready := false
+		for _, endpoint := range upstream.Endpoints {
+			paths, err := upstreamSocketGroups(readSockets, endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("upstream %s: %w", endpoint, err)
+			}
+			if len(paths) == 0 {
+				continue
+			}
+			if len(paths) != 1 {
+				return nil, fmt.Errorf("%w: %s has ambiguous listening cgroups", errUpstreamUnavailable, endpoint)
+			}
+			group, err := identify(paths[0])
+			if err != nil {
+				return nil, fmt.Errorf("upstream %s: %w", endpoint, err)
+			}
+			ready = true
+			if !slices.Contains(result, group) {
+				result = append(result, group)
+			}
+		}
+		if !ready {
+			return nil, fmt.Errorf("%w: %s has no listening cgroup", errUpstreamUnavailable, upstream.Name)
 		}
 	}
 	slices.SortFunc(result, func(a, b upstreamGroup) int { return strings.Compare(a.Path, b.Path) })
 	return result, nil
+}
+
+func upstreamSocketGroups(readSockets func(bool) (string, error), endpoint netip.AddrPort) ([]string, error) {
+	output, err := readSockets(endpoint.Addr().Is6())
+	if err != nil {
+		return nil, err
+	}
+	paths, err := parseSocketGroups(output, endpoint)
+	if err != nil || len(paths) > 0 || !endpoint.Addr().Is4() {
+		return paths, err
+	}
+	// A dual-stack wildcard may own the IPv4 socket as well.
+	output, err = readSockets(true)
+	if err != nil {
+		return nil, err
+	}
+	return parseSocketGroups(output, endpoint)
 }
 
 func upstreamRules(groups []upstreamGroup) string {

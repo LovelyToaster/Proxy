@@ -22,6 +22,7 @@ import (
 	"proxy.local/m0/internal/config"
 	"proxy.local/m0/internal/linuxsocket"
 	"proxy.local/m0/internal/logging"
+	"proxy.local/m0/internal/outbound"
 )
 
 const (
@@ -166,7 +167,7 @@ func startLinux(c config.Capture, directory string, resolver *net.Resolver, upst
 	if c.Mode == "off" {
 		return nil, nil
 	}
-	var endpoints []netip.AddrPort
+	var endpoints []outbound.LocalUpstream
 	if len(upstreams) > 0 {
 		var err error
 		endpoints, err = localUpstreamEndpoints(c, resolver, upstreams[0])

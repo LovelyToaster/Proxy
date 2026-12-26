@@ -37,7 +37,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 流量接管：支持 TCP 与 UDP 双栈捕获（可指定 CIDR 和端口范围），支持 53 端口 DNS 劫持。提供全局模式（`scope: global`，仅接管本机）、网关模式（`scope: gateway`，Linux 与 Windows 均同时接管外部转发与本机出站流量）与 Windows 单应用模式（`scope: application`）；全局与网关模式下统一旁路内网/保留地址（含 IPv6 ULA）并豁免非目标 53 端口流量。
 - 本地上游防回环：Linux 通过 cgroup v2 与 `ss --cgroup` 识别本地 SOCKS5/HTTP 上游服务或 Docker 容器并豁免其出站；Windows 根据监听端点 PID 过滤放行，支持 `exclude_applications` 进程路径白名单。
-- 全局或网关接管使用本机上游时，Proxy 服务可以先于上游启动。上游监听尚不可识别时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并持续检查，流量按系统原有路径传输，可能直出。上游可识别后自动启用接管。运行中上游监听消失时，同样会撤销接管并等待恢复。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
+- 全局或网关接管使用本机上游时，Proxy 服务可以先于上游启动。Proxy 检查上游的所有本地 IPv4 和 IPv6 候选，只绕过已确认的监听者。域名解析到多个本地地址时，允许仅在其中一部分地址监听，并继续检查其余候选。任一本机上游没有可确认的监听者，或已有监听者的归属无法确认时，Proxy 暂停透明 TCP、UDP 和 DNS 接管并等待恢复，流量按系统原有路径传输，可能直出。通过 Web 控制台或 `proxy status --json` 的 `capture_state` 字段查看实际状态（`waiting_upstream` 等待上游、`active` 接管生效、`off` 关闭）。
 - 全局或网关接管下，增加、删除或修改代理上游地址后请执行 `proxy restart`，让上游防回环规则与新地址同时生效。
 - DNS 引擎：支持 `udp`、`tcp`、`doh`、`doh3`、`dot`、`doq` 与 `system` 上游。支持 `domain`、`domain_suffix` 与 `geosite` 规则分流。包含配置期与运行期依赖循环检测；内置 ARC/LRU 缓存、Serve-Stale 过期可用、冷未命中 SingleFlight 并发合并、`negative_ttl` 负缓存兜底、`system` 上游签名隔离缓存及本地持久化。
 - 出站与路由：出站支持 `direct`、`socks5`（含 UDP ASSOCIATE）与 `http`。路由规则支持按 `cidr`、`geoip`、`port` 与 `network` 匹配。`direct` 直连 TCP 默认启用连接级 IPv6→IPv4 Happy Eyeballs 错峰竞速回退，结合内置 DNS 关联和按需 `A` 记录补查。单次 TCP 建连固定使用选路时的路由和 DNS 策略，IPv4 候选必须匹配同一出站。重载使原 DNS 关联失效时，继续尝试原 IPv6 地址。`direct` 直连 UDP 按客户端源端点复用未连接套接字实现 Full-Cone NAT，保留一致的外部端口映射并接收任意对端打洞回包。

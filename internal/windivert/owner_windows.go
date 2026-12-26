@@ -78,6 +78,13 @@ func cachedEndpointPID(p packet) uint32 {
 }
 
 func endpointPID(p packet) uint32 {
+	pid, _ := lookupEndpointPID(p)
+	return pid
+}
+
+// A successful lookup can find no listener. An ambiguous owner or failed system
+// lookup must be distinguished from a missing listener when choosing a bypass.
+func lookupEndpointPID(p packet) (uint32, bool) {
 	p.source = netip.AddrPortFrom(p.source.Addr().Unmap(), p.source.Port())
 	if p.target.IsValid() {
 		p.target = netip.AddrPortFrom(p.target.Addr().Unmap(), p.target.Port())
@@ -102,9 +109,10 @@ func endpointPID(p packet) uint32 {
 	bufPtr := tableBufPool.Get().(*[]byte)
 	defer tableBufPool.Put(bufPtr)
 	var data []byte
+	var read bool
 	for attempt := 0; attempt < 3; attempt++ {
 		if size < 4 || size > 8<<20 {
-			return 0
+			return 0, false
 		}
 		if uint32(cap(*bufPtr)) < size {
 			b := make([]byte, size)
@@ -116,17 +124,18 @@ func endpointPID(p packet) uint32 {
 			continue
 		}
 		if result != 0 || size < 4 || size > uint32(len(data)) {
-			return 0
+			return 0, false
 		}
 		data = data[:size]
+		read = true
 		break
 	}
-	if len(data) < 4 {
-		return 0
+	if !read {
+		return 0, false
 	}
 	count := binary.LittleEndian.Uint32(data)
 	if uint64(count)*uint64(rowSize)+4 > uint64(len(data)) {
-		return 0
+		return 0, false
 	}
 	var pid uint32
 	for i := 0; i < int(count); i++ {
@@ -152,11 +161,11 @@ func endpointPID(p packet) uint32 {
 		}
 		candidate := binary.LittleEndian.Uint32(row[owner:])
 		if candidate == 0 || pid != 0 && candidate != pid {
-			return 0
+			return 0, false
 		}
 		pid = candidate
 	}
-	return pid
+	return pid, true
 }
 
 func processPath(pid uint32) string {
