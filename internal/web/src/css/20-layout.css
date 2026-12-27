@@ -1,0 +1,217 @@
+/* 隐藏与显示辅助类 */
+.hidden {
+  display: none !important;
+}
+
+/* 仅首次进入显示的骨架屏加载动画 */
+.skeleton {
+  display: inline-block;
+  border-radius: 4px;
+  vertical-align: middle;
+  background: linear-gradient(90deg, var(--skeleton-base) 25%, var(--skeleton-shine) 50%, var(--skeleton-base) 75%);
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.25s infinite linear;
+}
+
+@keyframes skeleton-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.skeleton-lg {
+  height: 26px;
+  width: 68%;
+}
+
+.skeleton-sm {
+  height: 14px;
+  width: 48%;
+}
+
+.section-footer .skeleton-sm {
+  width: 34%;
+}
+
+.skeleton-row {
+  display: block;
+  height: 18px;
+  width: 100%;
+  margin-bottom: 14px;
+}
+
+.skeleton-w80 {
+  width: 80%;
+}
+
+.skeleton-w75 {
+  width: 75%;
+}
+
+.skeleton-w65 {
+  width: 65%;
+}
+
+.skeleton-ring {
+  width: 158px;
+  height: 158px;
+  border-radius: 50%;
+  background: transparent;
+  border: 26px solid var(--skeleton-base);
+  animation: skeleton-pulse 1.25s infinite ease-in-out;
+}
+
+@keyframes skeleton-pulse {
+  0%, 100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .skeleton-ring {
+    animation: none !important;
+  }
+}
+
+/* 响应式调整 */
+@media (max-width: 768px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    transform: translateX(-100%);
+    box-shadow: 2px 0 8px rgba(0, 0, 0, 0.15);
+  }
+
+  .sidebar.open {
+    transform: translateX(0);
+  }
+
+  .content-area {
+    padding: 16px;
+  }
+
+  .section-box {
+    height: auto;
+    min-height: 380px;
+  }
+
+  .pie-wrapper {
+    flex-wrap: wrap;
+    gap: 16px;
+  }
+
+  .pie-legend {
+    width: 100%;
+    max-width: none;
+  }
+
+  .legend-row {
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .legend-title {
+    font-size: 13.5px;
+  }
+
+  .legend-stat {
+    font-size: 13px;
+  }
+
+  .legend-latency {
+    min-width: 64px;
+    font-size: 13px;
+  }
+}
+
+.diagnostic-meta, .diagnostic-queue {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+.diagnostic-warning {
+  color: var(--tag-warn);
+  margin-bottom: 12px;
+}
+.diagnostic-stack {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.diagnostic-panel {
+  min-width: 0;
+  align-self: start;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+.diagnostic-panel h2, .diagnostic-panel h3 {
+  font-size: 15px;
+  margin: 0 0 12px;
+}
+.diagnostic-panel h3 { margin-top: 16px; }
+.diagnostic-panel dl { margin: 0; }
+.diagnostic-panel dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+.diagnostic-panel dl > div:last-child {
+  border-bottom: none;
+}
+.diagnostic-panel dd {
+  margin: 0;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.diagnostic-panel progress {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 7px;
+  margin-bottom: 8px;
+  border: 0;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--bar-bg);
+}
+.diagnostic-panel progress::-webkit-progress-bar { background: var(--bar-bg); }
+.diagnostic-panel progress::-webkit-progress-value { background: var(--bar-fill); }
+.diagnostic-panel progress::-moz-progress-bar { background: var(--bar-fill); }
+.diagnostics .metric-card { min-width: 0; }
+.diagnostics .metric-value { overflow-wrap: anywhere; }
+.diagnostic-chart { display: flex; gap: 8px; }
+.chart-scale, .chart-times {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.chart-scale {
+  flex-direction: column;
+  text-align: right;
+  height: 160px;
+}
+.chart-plot { flex: 1; min-width: 0; position: relative; }
+.chart-plot svg { display: block; width: 100%; height: 185px; overflow: visible; }
+.chart-plot path, .chart-plot polyline {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+.chart-plot path { stroke: var(--border); }
+.chart-plot polyline { stroke: var(--bar-fill); stroke-width: 2; }
+.chart-plot circle { fill: var(--bar-fill); }

@@ -59,6 +59,7 @@ type DNSOverview struct {
 
 // OverviewData aggregates the dashboard status metrics.
 type OverviewData struct {
+	StatsRange   string            `json:"stats_range,omitempty"`
 	Driver       string            `json:"driver"`
 	CaptureState string            `json:"capture_state"`
 	Scope        string            `json:"scope"`
@@ -181,13 +182,21 @@ func (s *Server) Serve() error {
 // Shutdown gracefully shuts down the server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.process.stop()
-	return s.http.Shutdown(ctx)
+	return s.releaseListener(s.http.Shutdown(ctx))
 }
 
 // Close immediately closes the listener and active connections.
 func (s *Server) Close() error {
 	s.process.stop()
-	return s.http.Close()
+	return s.releaseListener(s.http.Close())
+}
+
+// Serve 开始之前，http.Server 尚未登记 New 已绑定的监听器。
+func (s *Server) releaseListener(err error) error {
+	if closeErr := s.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+		return errors.Join(err, closeErr)
+	}
+	return err
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {

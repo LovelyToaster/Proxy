@@ -44,7 +44,10 @@ function dashboard(stubOverview = true) {
     },
     alert: message => notices.push(message)
   });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8'), ctx);
+  const dir = path.join(__dirname, 'src/js');
+  const parts = [path.join(__dirname, 'static/app.js'),
+    ...fs.readdirSync(dir).filter(n => n.endsWith('.js')).sort().map(n => path.join(dir, n))];
+  vm.runInContext(parts.map(p => fs.readFileSync(p, 'utf8')).join('\n'), ctx);
   const renders = [];
   if (stubOverview) ctx.renderOverview = value => renders.push(value);
   return { ctx, warning, notices, renders, element };
@@ -112,6 +115,7 @@ test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () =
   const { ctx, element } = dashboard(false);
   vm.runInContext(`
     renderOverview({
+      stats_range: 'session',
       driver: 'WinDivert',
       scope: '全局透明接管',
       active_tcp: 46,
@@ -121,6 +125,7 @@ test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () =
       dns_stats: { cached: 10, max_entries: 4096, hit_rate: '50%', queries: 0 }
     }, true);
   `, ctx);
+  assert.match(element('overview-range').textContent, /本次运行/);
   assert.equal(element('metric-tcp').innerText, '46 个活跃 / 上限 1024');
   assert.equal(element('metric-tcp-sub').innerText, '总失败 10 次');
   assert.equal(element('metric-udp-sessions').innerText, '91 会话');
@@ -257,4 +262,60 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空�
   ctx.showPerfTooltip({ clientX: 150, clientY: 50 }, 'rss', 2);
   assert.match(element('perf-tip-rss').innerHTML, /常驻内存：<b>2\.0 MiB<\/b>/);
   assert.match(element('perf-tip-rss').innerHTML, /Go 堆使用：<b>1\.0 MiB<\/b>/);
+});
+
+test('模块入口无内联事件，日志模块按需加载', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
+  assert.match(html, /<script type="module" src="app.js">/);
+  assert.doesNotMatch(html, /\son(?:click|input|change)=/);
+  const entry = fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8');
+  assert.match(entry, /import\('\.\/logs\.js'\)/);
+});
+
+test('日志 SSE 恢复时取消轮询，切页后忽略迟到事件', async t => {
+  const { ctx, element } = dashboard();
+  const handlers = new Map();
+  const sources = [];
+  for (const id of ['log-search','log-level-filter','log-runtime-level','btn-reset-log-level',
+    'auto-scroll-toggle','btn-pause-stream','clearLogs','exportLogs','log-terminal']) {
+    element(id).addEventListener = (type, fn) => handlers.set(id, fn);
+  }
+  let poll;
+  class Source {
+    constructor() { sources.push(this); }
+    close() { this.closed = true; }
+  }
+  const fake = {
+    document: ctx.document, window: { EventSource: Source }, EventSource: Source,
+    fetch(url, options) {
+      if (url === '/api/logs/level') return Promise.resolve({ ok: false });
+      poll = options.signal;
+      return new Promise((resolve, reject) => poll.addEventListener('abort', () => reject(Error('abort'))));
+    }
+  };
+  for (const [key, value] of Object.entries(fake)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else delete globalThis[key];
+    });
+    globalThis[key] = value;
+  }
+  const code = fs.readFileSync(path.join(__dirname, 'static/logs.js'), 'utf8');
+  const view = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  t.after(view.stopLogStream);
+  view.openLogs(false);
+  view.openLogs(false);
+  assert.equal(sources.length, 1);
+  const source = sources[0];
+  source.onerror();
+  await new Promise(resolve => setTimeout(resolve, 2100));
+  assert.equal(poll.aborted, false);
+  source.onopen();
+  assert.equal(poll.aborted, true);
+  view.stopLogStream();
+  assert.equal(source.closed, true);
+  source.onopen();
+  view.openLogs(false);
+  assert.equal(sources.length, 2);
 });

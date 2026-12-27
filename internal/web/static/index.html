@@ -9,7 +9,7 @@
 <body>
 
   <!-- 小屏幕侧边栏遮罩层 -->
-  <div id="sidebar-overlay" class="sidebar-overlay" onclick="toggleSidebar(false)"></div>
+  <div id="sidebar-overlay" class="sidebar-overlay"></div>
 
   <!-- 左侧固定/抽屉式侧边栏 -->
   <aside id="sidebar" class="sidebar">
@@ -18,12 +18,12 @@
     </div>
 
     <nav class="sidebar-nav">
-      <button id="nav-overview" class="nav-item active" onclick="switchTab('overview')">
+      <button id="nav-overview" class="nav-item active">
         总览
       </button>
-      <button id="nav-stats" class="nav-item" onclick="switchTab('stats')">统计</button>
-      <button id="nav-performance" class="nav-item" onclick="switchTab('performance')">性能</button>
-      <button id="nav-logs" class="nav-item" onclick="switchTab('logs')">
+      <button id="nav-stats" class="nav-item">统计</button>
+      <button id="nav-performance" class="nav-item">性能</button>
+      <button id="nav-logs" class="nav-item">
         日志
       </button>
     </nav>
@@ -32,9 +32,9 @@
     <div class="sidebar-footer">
       <div class="theme-label">外观设置</div>
       <div class="theme-toggle-group">
-        <button id="btn-theme-light" class="theme-btn" onclick="setTheme('light')">浅色</button>
-        <button id="btn-theme-dark" class="theme-btn" onclick="setTheme('dark')">深色</button>
-        <button id="btn-theme-auto" class="theme-btn" onclick="setTheme('auto')">跟随</button>
+        <button id="btn-theme-light" class="theme-btn">浅色</button>
+        <button id="btn-theme-dark" class="theme-btn">深色</button>
+        <button id="btn-theme-auto" class="theme-btn">跟随</button>
       </div>
     </div>
   </aside>
@@ -44,20 +44,20 @@
     <!-- 顶部操作栏 -->
     <header class="top-header">
       <div class="top-header-left">
-        <button class="menu-toggle-btn" onclick="toggleSidebar()" title="折叠/展开侧边栏">
+        <button class="menu-toggle-btn" title="折叠/展开侧边栏">
           ☰
         </button>
         <div id="page-title" class="page-title">系统总览</div>
       </div>
 
       <div class="top-header-actions">
-        <button class="action-btn" onclick="refreshPage(true)" title="刷新数据">
+        <button class="action-btn" id="refreshPage" title="刷新数据">
           刷新数据
         </button>
-        <button class="action-btn" onclick="flushDNS()" title="清空 DNS 缓存">
+        <button class="action-btn" id="flushDNS" title="清空 DNS 缓存">
           清空DNS
         </button>
-        <button class="action-btn" id="reload-button" onclick="reloadConfig()" title="重新加载配置文件">
+        <button class="action-btn" id="reload-button" title="重新加载配置文件">
           重载配置
         </button>
       </div>
@@ -69,7 +69,7 @@
       <!-- 视图 1：总览 -->
       <section id="view-overview">
         <p id="overview-warning" role="status" hidden></p>
-        <p class="diagnostic-meta">累计指标与分布统计展示近 24 小时数据</p>
+        <p id="overview-range" class="diagnostic-meta">累计指标与分布统计展示近 24 小时数据</p>
         <!-- 顶部指标卡片 -->
         <div class="overview-grid">
           <div class="metric-card">
@@ -180,8 +180,8 @@
       <section id="view-logs" class="logs-view hidden">
         <div class="logs-toolbar">
           <div class="logs-filters">
-            <input type="text" id="log-search" class="log-search-input" placeholder="按关键词过滤日志..." oninput="filterLogs()">
-            <select id="log-level-filter" class="log-select" onchange="filterLogs()" title="按级别筛选已加载日志">
+            <input type="text" id="log-search" class="log-search-input" placeholder="按关键词过滤日志...">
+            <select id="log-level-filter" class="log-select" title="按级别筛选已加载日志">
               <option value="all">显示：全部级别</option>
               <option value="debug">显示：调试及以上</option>
               <option value="info">显示：信息及以上</option>
@@ -192,21 +192,21 @@
           <div class="logs-controls">
             <div class="log-level-control">
               <span class="log-level-caption">运行级别</span>
-              <select id="log-runtime-level" class="log-select" onchange="changeRuntimeLogLevel(this.value)" title="临时切换后端日志输出级别（仅当前运行期生效）">
+              <select id="log-runtime-level" class="log-select" title="临时切换后端日志输出级别（仅当前运行期生效）">
                 <option value="debug">调试 (debug)</option>
                 <option value="info">信息 (info)</option>
                 <option value="warn">警告 (warn)</option>
                 <option value="error">错误 (error)</option>
               </select>
-              <button id="btn-reset-log-level" class="action-btn hidden" onclick="resetRuntimeLogLevel()" title="恢复配置文件中的默认日志级别">恢复默认</button>
+              <button id="btn-reset-log-level" class="action-btn hidden" title="恢复配置文件中的默认日志级别">恢复默认</button>
             </div>
             <label class="checkbox-label">
-              <input type="checkbox" id="auto-scroll-toggle" checked onchange="toggleAutoScroll(this.checked)">
+              <input type="checkbox" id="auto-scroll-toggle" checked>
               <span>自动滚动</span>
             </label>
-            <button class="action-btn" id="btn-pause-stream" onclick="toggleStream()">暂停</button>
-            <button class="action-btn" onclick="clearLogs()">清屏</button>
-            <button class="action-btn" onclick="exportLogs()">导出</button>
+            <button class="action-btn" id="btn-pause-stream">暂停</button>
+            <button class="action-btn" id="clearLogs">清屏</button>
+            <button class="action-btn" id="exportLogs">导出</button>
           </div>
         </div>
 
@@ -218,6 +218,6 @@
     </div>
   </main>
 
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

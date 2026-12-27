@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -316,6 +317,64 @@ func TestScopeText(t *testing.T) {
 	for _, tc := range cases {
 		if got := ScopeText(tc.scope, tc.mode, true, true); got != tc.want {
 			t.Fatalf("ScopeText(%q, %q) = %q, want %q", tc.scope, tc.mode, got, tc.want)
+		}
+	}
+}
+
+func TestCloseBeforeServeReleasesPort(t *testing.T) {
+	for _, mode := range []string{"close", "shutdown"} {
+		t.Run(mode, func(t *testing.T) {
+			s, err := New("127.0.0.1:0", &mockProvider{}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			address := s.Addr().String()
+			if mode == "shutdown" {
+				err = s.Shutdown(t.Context())
+			} else {
+				err = s.Close()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, err := net.Listen("tcp", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Close()
+		})
+	}
+}
+
+func TestBundledAssets(t *testing.T) {
+	handler := AssetHandler()
+	for path, marker := range map[string]string{"/app.js": "function bindChartControls(", "/logs.js": "export function openLogs(", "/style.css": ".stats-toolbar"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), marker) {
+			t.Fatalf("missing tail of %s", path)
+		}
+		contentType := strings.Split(rec.Header().Get("Content-Type"), ";")[0]
+		if strings.HasSuffix(path, ".js") {
+			if contentType != "text/javascript" && contentType != "application/javascript" {
+				t.Fatalf("%s: invalid module MIME type %q", path, contentType)
+			}
+		} else if contentType != "text/css" {
+			t.Fatalf("%s: invalid stylesheet MIME type %q", path, contentType)
+		}
+		stale := httptest.NewRequest("GET", path, nil)
+		stale.Header.Set("If-None-Match", `"old-version"`)
+		fresh := httptest.NewRecorder()
+		handler.ServeHTTP(fresh, stale)
+		if fresh.Code != 200 || fresh.Body.String() != rec.Body.String() || fresh.Header().Get("ETag") == "" {
+			t.Fatalf("stale cache for %s: %d", path, fresh.Code)
+		}
+		req := httptest.NewRequest("HEAD", path, nil)
+		req.Header.Set("If-None-Match", rec.Header().Get("ETag"))
+		cached := httptest.NewRecorder()
+		handler.ServeHTTP(cached, req)
+		if cached.Code != 304 || cached.Body.Len() != 0 {
+			t.Fatalf("cached %s: %d", path, cached.Code)
 		}
 	}
 }
