@@ -3,7 +3,7 @@ let currentTheme = 'auto';
 
 function setTheme(mode) {
   currentTheme = mode;
-  localStorage.setItem('proxy_theme', mode);
+  try { localStorage.setItem('proxy_theme', mode); } catch { /* 仅本页生效 */ }
   applyTheme();
 }
 

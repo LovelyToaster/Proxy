@@ -96,9 +96,11 @@ function trendChart(title, kind, field, minimumScale, unit, color) {
     const cx = xOf(sample.time);
     const prevX = idx > 0 ? xOf(samples[idx - 1].time) : cx - 4;
     const nextX = idx + 1 < samples.length ? xOf(samples[idx + 1].time) : cx + 4;
-    const left = Math.max(0, (prevX + cx) / 2);
+    // 最新样本落在右边界，最小命中区必须完整留在 SVG 内。
+    const minWidth = 3;
+    const left = Math.min(W - minWidth, Math.max(0, (prevX + cx) / 2));
     const right = Math.min(W, (cx + nextX) / 2);
-    const width = Math.max(3, right - left);
+    const width = Math.max(minWidth, right - left);
     return '<rect class="chart-hit" x="' + left.toFixed(1) + '" y="' + padT + '" width="' + width.toFixed(1) + '" height="' + plotH +
       '" fill="transparent" data-index="' + idx + '"/>';
   }).join('');

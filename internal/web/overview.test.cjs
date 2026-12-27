@@ -3,8 +3,49 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const os = require('node:os');
+const { pathToFileURL } = require('node:url');
 
-function dashboard(stubOverview = true) {
+function browserGlobals(t, values) {
+  for (const [key, value] of Object.entries(values)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (original) Object.defineProperty(globalThis, key, original);
+      else delete globalThis[key];
+    });
+    globalThis[key] = value;
+  }
+}
+
+// 与 assets.go 的 bundle 顺序一致。每例使用独立模块目录，避免复用模块状态。
+function dashboardSource() {
+  const dir = path.join(__dirname, 'src/js');
+  const parts = [path.join(__dirname, 'static/app.js'),
+    ...fs.readdirSync(dir).filter(n => n.endsWith('.js')).sort().map(n => path.join(dir, n))];
+  return parts.map(file => fs.readFileSync(file, 'utf8') + '\n').join('');
+}
+
+async function loadDashboard(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxy-web-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+  fs.copyFileSync(path.join(__dirname, 'static/logs.js'), path.join(dir, 'logs.js'));
+  // 测试副本只追加访问入口，生产页面不暴露内部状态。
+  const entry = path.join(dir, 'app.js');
+  fs.writeFileSync(entry, dashboardSource() + `
+    export { fetchOverviewData, reloadConfig, tabFromHash, renderOverview, renderStats,
+      showStatsActivityTip, hideStatsActivityTip, showStatsErrorTip, fetchDiagnostic,
+      cancelPageRequests, recordPerformance, renderPerformance, performanceSamples,
+      showPerfTooltip, hidePerfTooltip, formatPointLabel, statsActHover, setStatsRange,
+      refreshPage, logView };
+    export function selectTab(tab) { currentTab = tab; }
+    export function stubOverview(fn) { renderOverview = fn; }
+    export function stubDiagnostic(fn) { fetchDiagnostic = fn; }
+  `);
+  return import(pathToFileURL(entry).href);
+}
+
+async function dashboard(t, stubOverview = true) {
   const warning = { hidden: true };
   const notices = [];
   const elements = new Map([['overview-warning', warning]]);
@@ -34,8 +75,9 @@ function dashboard(stubOverview = true) {
     }
     return elements.get(id);
   };
-  const ctx = vm.createContext({
-    AbortController, setTimeout, clearTimeout,
+  browserGlobals(t, {
+    EventSource: undefined,
+    fetch: () => { throw Error('未模拟的请求'); },
     window: { matchMedia: () => ({ addEventListener() {} }), devicePixelRatio: 1 },
     document: {
       documentElement: { classList: { contains() { return false; } } },
@@ -44,37 +86,34 @@ function dashboard(stubOverview = true) {
     },
     alert: message => notices.push(message)
   });
-  const dir = path.join(__dirname, 'src/js');
-  const parts = [path.join(__dirname, 'static/app.js'),
-    ...fs.readdirSync(dir).filter(n => n.endsWith('.js')).sort().map(n => path.join(dir, n))];
-  vm.runInContext(parts.map(p => fs.readFileSync(p, 'utf8')).join('\n'), ctx);
+  const ctx = await loadDashboard(t);
   const renders = [];
-  if (stubOverview) ctx.renderOverview = value => renders.push(value);
+  if (stubOverview) ctx.stubOverview(value => renders.push(value));
   return { ctx, warning, notices, renders, element };
 }
 
-test('首次超时、恢复、再次离线及恢复', async () => {
-  const { ctx, warning } = dashboard();
-  ctx.fetch = () => Promise.reject(new DOMException('timeout', 'AbortError'));
+test('首次超时、恢复、再次离线及恢复', async t => {
+  const { ctx, warning } = await dashboard(t);
+  globalThis.fetch = () => Promise.reject(new DOMException('timeout', 'AbortError'));
   await ctx.fetchOverviewData();
   assert.equal(warning.hidden, false);
-  ctx.fetch = async () => ({ ok: true, json: async () => ({}) });
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({}) });
   await ctx.fetchOverviewData();
   assert.equal(warning.hidden, true);
-  const online = ctx.fetch;
-  ctx.fetch = async () => { throw Error('offline'); };
+  const online = globalThis.fetch;
+  globalThis.fetch = async () => { throw Error('offline'); };
   await ctx.fetchOverviewData();
   assert.match(warning.textContent, /上次更新/);
   assert.equal(warning.hidden, false);
-  ctx.fetch = online;
+  globalThis.fetch = online;
   await ctx.fetchOverviewData();
   assert.equal(warning.hidden, true);
 });
 
-test('强制刷新后忽略迟到的旧结果，并阻止重叠轮询', async () => {
-  const { ctx, renders } = dashboard();
+test('强制刷新后忽略迟到的旧结果，并阻止重叠轮询', async t => {
+  const { ctx, renders } = await dashboard(t);
   const requests = [];
-  ctx.fetch = (url, { signal }) => new Promise(resolve => requests.push({ signal, resolve }));
+  globalThis.fetch = (url, { signal }) => new Promise(resolve => requests.push({ signal, resolve }));
   const older = ctx.fetchOverviewData();
   const newer = ctx.fetchOverviewData(true);
   assert.equal(requests[0].signal.aborted, true);
@@ -87,10 +126,10 @@ test('强制刷新后忽略迟到的旧结果，并阻止重叠轮询', async ()
   assert.deepEqual(renders, ['new']);
 });
 
-test('重载防重复提交并展示服务返回的重启提示', async () => {
-  const { ctx, notices } = dashboard();
+test('重载防重复提交并展示服务返回的重启提示', async t => {
+  const { ctx, notices } = await dashboard(t);
   let count = 0;
-  ctx.fetch = async () => {
+  globalThis.fetch = async () => {
     count++;
     return { ok: false, text: async () => 'web.listen 请执行 proxy restart' };
   };
@@ -99,8 +138,8 @@ test('重载防重复提交并展示服务返回的重启提示', async () => {
   assert.deepEqual(notices, ['web.listen 请执行 proxy restart']);
 });
 
-test('总览是默认页，异常锚点兼容跳转到统计页', () => {
-  const { ctx } = dashboard();
+test('总览是默认页，异常锚点兼容跳转到统计页', async t => {
+  const { ctx } = await dashboard(t);
   for (const [hash, view] of [['', 'overview'], ['#invalid', 'overview'], ['#toString', 'overview'],
     ['#stats', 'stats'], ['#errors', 'stats'], ['#performance', 'performance'], ['#logs', 'logs']]) {
     assert.equal(ctx.tabFromHash(hash), view);
@@ -111,20 +150,18 @@ test('总览是默认页，异常锚点兼容跳转到统计页', () => {
   assert.doesNotMatch(html, /nav-errors|查看异常|udp-budget/);
 });
 
-test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () => {
-  const { ctx, element } = dashboard(false);
-  vm.runInContext(`
-    renderOverview({
-      stats_range: 'session',
-      driver: 'WinDivert',
-      scope: '全局透明接管',
-      active_tcp: 46,
-      max_tcp: 1024,
-      tcp_errors: { limit_rejected: 2, routing_failed: 1, prepare_failed: 0, dial_failed: 3, relay_failed: 4 },
-      udp_stats: { active: 91, dropped: 5, kernel_dropped: 2, capture_dropped: 1 },
-      dns_stats: { cached: 10, max_entries: 4096, hit_rate: '50%', queries: 0 }
-    }, true);
-  `, ctx);
+test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', async t => {
+  const { ctx, element } = await dashboard(t, false);
+  ctx.renderOverview({
+    stats_range: 'session',
+    driver: 'WinDivert',
+    scope: '全局透明接管',
+    active_tcp: 46,
+    max_tcp: 1024,
+    tcp_errors: { limit_rejected: 2, routing_failed: 1, prepare_failed: 0, dial_failed: 3, relay_failed: 4 },
+    udp_stats: { active: 91, dropped: 5, kernel_dropped: 2, capture_dropped: 1 },
+    dns_stats: { cached: 10, max_entries: 4096, hit_rate: '50%', queries: 0 }
+  }, true);
   assert.match(element('overview-range').textContent, /本次运行/);
   assert.equal(element('metric-tcp').innerText, '46 个活跃 / 上限 1024');
   assert.equal(element('metric-tcp-sub').innerText, '总失败 10 次');
@@ -132,8 +169,8 @@ test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', () =
   assert.equal(element('metric-udp-drops').innerText, '总丢包 8');
 });
 
-test('统计页区分零值、未启用和缺失，使用实际队列预算并支持悬停气泡', () => {
-  const { ctx, element } = dashboard();
+test('统计页区分零值、未启用和缺失，使用实际队列预算并支持悬停气泡', async t => {
+  const { ctx, element } = await dashboard(t);
   const baseReport = {
     range: '24h',
     step_seconds: 3600,
@@ -191,10 +228,10 @@ test('统计页区分零值、未启用和缺失，使用实际队列预算并�
   assert.match(view.innerHTML, /查询失败<\/dt><dd[^>]*>0 次查询/);
 });
 
-test('切页、时段切换和手动刷新忽略迟到响应，首次失败与过期分别提示', async () => {
-  const { ctx, element } = dashboard();
+test('切页、时段切换和手动刷新忽略迟到响应，首次失败与过期分别提示', async t => {
+  const { ctx, element } = await dashboard(t);
   const requests = [];
-  ctx.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
+  globalThis.fetch = (url, { signal }) => new Promise(resolve => requests.push({ url, signal, resolve }));
   const older = ctx.fetchDiagnostic('performance');
   ctx.cancelPageRequests();
   const statsReq = ctx.fetchDiagnostic('stats', true);
@@ -205,53 +242,60 @@ test('切页、时段切换和手动刷新忽略迟到响应，首次失败与�
   await Promise.all([older, statsReq]);
   assert.notEqual(element('performance-warning').hidden, false);
   assert.match(element('stats-warning').textContent, /暂时无法加载/);
-  ctx.fetch = async () => ({ ok: true, json: async () => ({ range: '24h', sampled_at: '2026-01-01T00:00:00Z', summary: {}, points: [] }) });
+  globalThis.fetch = async () => ({ ok: true, json: async () => ({ range: '24h', sampled_at: '2026-01-01T00:00:00Z', summary: {}, points: [] }) });
   await ctx.fetchDiagnostic('stats', true);
   const view = element('stats-data').innerHTML;
   assert.equal(element('stats-warning').hidden, true);
-  ctx.fetch = async () => ({ ok: false });
+  globalThis.fetch = async () => ({ ok: false });
   await ctx.fetchDiagnostic('stats', true);
   assert.match(element('stats-warning').textContent, /数据已过期/);
   assert.equal(element('stats-data').innerHTML, view);
 });
 
-test('性能趋势有界，重复时间去重，断档不连线，重启清空并支持悬停气泡', () => {
-  const { ctx, element } = dashboard();
-  ctx.sample = { started_at: 'first', uptime_seconds: 10, cpu_percent: 0, rss_bytes: 1048576, heap_bytes: 524288, goroutines: 7 };
-  vm.runInContext('for (let i = 0; i < 160; i++) recordPerformance({ ...sample, sampled_at: new Date(i * 2000).toISOString() })', ctx);
-  assert.equal(vm.runInContext('performanceSamples.length', ctx), 150);
-  vm.runInContext('currentTab = "performance"; cancelPageRequests();', ctx);
-  vm.runInContext('renderPerformance({ ...sample, sampled_at: new Date(320000).toISOString() })', ctx);
-  assert.equal(vm.runInContext('performanceSamples.at(-1).gap', ctx), true);
+test('性能趋势有界，重复时间去重，断档不连线，重启清空并支持悬停气泡', async t => {
+  const { ctx, element } = await dashboard(t);
+  const sample = { started_at: 'first', uptime_seconds: 10, cpu_percent: 0, rss_bytes: 1048576, heap_bytes: 524288, goroutines: 7 };
+  for (let i = 0; i < 160; i++) ctx.recordPerformance({ ...sample, sampled_at: new Date(i * 2000).toISOString() });
+  assert.equal(ctx.performanceSamples.length, 150);
+  ctx.selectTab('performance');
+  ctx.cancelPageRequests();
+  ctx.renderPerformance({ ...sample, sampled_at: new Date(320000).toISOString() });
+  assert.equal(ctx.performanceSamples.at(-1).gap, true);
   assert.match(element('performance-data').innerHTML, /<circle /);
-  vm.runInContext('recordPerformance({ ...sample, sampled_at: new Date(320000).toISOString() })', ctx);
-  assert.equal(vm.runInContext('performanceSamples.at(-1).gap', ctx), true);
-  vm.runInContext('renderPerformance({ ...sample, started_at: "second", sampled_at: new Date(322000).toISOString(), cpu_percent: null, cpu_state: "sampling", rss_bytes: null })', ctx);
-  assert.equal(vm.runInContext('performanceSamples.length', ctx), 1);
+  ctx.recordPerformance({ ...sample, sampled_at: new Date(320000).toISOString() });
+  assert.equal(ctx.performanceSamples.at(-1).gap, true);
+  ctx.renderPerformance({ ...sample, started_at: "second", sampled_at: new Date(322000).toISOString(), cpu_percent: null, cpu_state: "sampling", rss_bytes: null });
+  assert.equal(ctx.performanceSamples.length, 1);
   assert.match(element('performance-data').innerHTML, /采样中/);
   assert.match(element('performance-data').innerHTML, /不可用/);
   assert.doesNotMatch(element('performance-data').innerHTML, /<polyline/);
 
   // 服务端持续采样返回历史数组时，首次打开直接渲染折线并支持悬停展示 CPU 与常驻内存/Go 堆
-  vm.runInContext(`
-    renderPerformance({
-      started_at: 'third',
-      sampled_at: new Date(6000).toISOString(),
-      uptime_seconds: 6,
-      cpu_percent: 12.5,
-      cpu_state: 'available',
-      rss_bytes: 2097152,
-      heap_bytes: 1048576,
-      goroutines: 12,
-      samples: [
-        { sampled_at: new Date(2000).toISOString(), cpu_percent: 5.0, rss_bytes: 1048576, heap_bytes: 524288 },
-        { sampled_at: new Date(4000).toISOString(), cpu_percent: 10.0, rss_bytes: 1572864, heap_bytes: 786432 },
-        { sampled_at: new Date(6000).toISOString(), cpu_percent: 12.5, rss_bytes: 2097152, heap_bytes: 1048576 }
-      ]
-    });
-  `, ctx);
-  assert.equal(vm.runInContext('performanceSamples.length', ctx), 3);
+  ctx.renderPerformance({
+    started_at: 'third',
+    sampled_at: new Date(6000).toISOString(),
+    uptime_seconds: 6,
+    cpu_percent: 12.5,
+    cpu_state: 'available',
+    rss_bytes: 2097152,
+    heap_bytes: 1048576,
+    goroutines: 12,
+    samples: [
+      { sampled_at: new Date(2000).toISOString(), cpu_percent: 5.0, rss_bytes: 1048576, heap_bytes: 524288 },
+      { sampled_at: new Date(4000).toISOString(), cpu_percent: 10.0, rss_bytes: 1572864, heap_bytes: 786432 },
+      { sampled_at: new Date(6000).toISOString(), cpu_percent: 12.5, rss_bytes: 2097152, heap_bytes: 1048576 }
+    ]
+  });
+  assert.equal(ctx.performanceSamples.length, 3);
   assert.match(element('performance-data').innerHTML, /<polyline /);
+  const latest = [...element('performance-data').innerHTML.matchAll(
+    /<rect class="chart-hit" x="([\d.]+)"[^>]*width="([\d.]+)"[^>]*data-index="2"/g
+  )];
+  assert.equal(latest.length, 2);
+  for (const [, left, width] of latest) {
+    assert.ok(Number(width) >= 3);
+    assert.equal(Number(left) + Number(width), 600);
+  }
 
   ctx.showPerfTooltip({ clientX: 150, clientY: 50 }, 'cpu', 2);
   assert.equal(element('perf-tip-cpu').classList.contains('visible'), true);
@@ -264,16 +308,38 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空�
   assert.match(element('perf-tip-rss').innerHTML, /Go 堆使用：<b>1\.0 MiB<\/b>/);
 });
 
+test('首帧在样式加载前恢复主题，存储不可用时跟随系统', () => {
+  const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
+  const head = html.slice(0, html.indexOf('<link rel="stylesheet"'));
+  const script = head.match(/<script>([\s\S]*?)<\/script>/)[1];
+  for (const [saved, dark, expected] of [
+    ['dark', false, 'dark'], ['light', true, 'light'], ['auto', true, 'dark'],
+    [null, false, 'light'], [undefined, true, 'dark'],
+  ]) {
+    const root = { className: 'light', dataset: {} };
+    vm.runInNewContext(script, {
+      document: { documentElement: root },
+      matchMedia: () => ({ matches: dark }),
+      localStorage: { getItem(key) {
+        if (saved === undefined) throw new Error('storage disabled');
+        return key === 'proxy_theme' ? saved : null;
+      } },
+    });
+    assert.equal(root.className, expected);
+    assert.equal(root.dataset.initialTheme, saved || 'auto');
+  }
+});
+
 test('模块入口无内联事件，日志模块按需加载', () => {
   const html = fs.readFileSync(path.join(__dirname, 'static/index.html'), 'utf8');
   assert.match(html, /<script type="module" src="app.js">/);
-  assert.doesNotMatch(html, /\son(?:click|input|change)=/);
+  assert.doesNotMatch(html + dashboardSource() + fs.readFileSync(path.join(__dirname, 'static/logs.js'), 'utf8'), /\son\w+\s*=/i);
   const entry = fs.readFileSync(path.join(__dirname, 'static/app.js'), 'utf8');
   assert.match(entry, /import\('\.\/logs\.js'\)/);
 });
 
 test('日志 SSE 恢复时取消轮询，切页后忽略迟到事件', async t => {
-  const { ctx, element } = dashboard();
+  const { ctx, element } = await dashboard(t);
   const handlers = new Map();
   const sources = [];
   for (const id of ['log-search','log-level-filter','log-runtime-level','btn-reset-log-level',
@@ -286,25 +352,20 @@ test('日志 SSE 恢复时取消轮询，切页后忽略迟到事件', async t =
     close() { this.closed = true; }
   }
   const fake = {
-    document: ctx.document, window: { EventSource: Source }, EventSource: Source,
+    window: { EventSource: Source }, EventSource: Source,
     fetch(url, options) {
       if (url === '/api/logs/level') return Promise.resolve({ ok: false });
       poll = options.signal;
       return new Promise((resolve, reject) => poll.addEventListener('abort', () => reject(Error('abort'))));
     }
   };
-  for (const [key, value] of Object.entries(fake)) {
-    const original = Object.getOwnPropertyDescriptor(globalThis, key);
-    t.after(() => {
-      if (original) Object.defineProperty(globalThis, key, original);
-      else delete globalThis[key];
-    });
-    globalThis[key] = value;
-  }
-  const code = fs.readFileSync(path.join(__dirname, 'static/logs.js'), 'utf8');
-  const view = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  Object.assign(globalThis, fake);
+  ctx.selectTab('logs');
+  assert.equal(ctx.logView, undefined);
+  await ctx.refreshPage();
+  const view = ctx.logView;
+  assert.ok(view);
   t.after(view.stopLogStream);
-  view.openLogs(false);
   view.openLogs(false);
   assert.equal(sources.length, 1);
   const source = sources[0];
@@ -318,4 +379,70 @@ test('日志 SSE 恢复时取消轮询，切页后忽略迟到事件', async t =
   source.onopen();
   view.openLogs(false);
   assert.equal(sources.length, 2);
+});
+
+test('跨时区标签、切换时段和空趋势不沿用旧悬停', async t => {
+  const { ctx, element } = await dashboard(t);
+  const original = process.env.TZ;
+  t.after(() => {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  });
+  const timestamp = '2026-12-31T18:02:00Z';
+  for (const [zone, label] of [['UTC', '12-31 18:02'], ['Asia/Shanghai', '01-01 02:02']]) {
+    process.env.TZ = zone;
+    assert.equal(ctx.formatPointLabel(timestamp, 3600), label);
+    assert.equal(ctx.formatPointLabel(timestamp, 300), label.slice(-5));
+  }
+  ctx.renderStats({ range: '24h', points: [{ timestamp, tcp: 6, udp: 0, dns_queries: 0 }] }, true);
+  ctx.showStatsActivityTip({ clientX: 80, clientY: 40 }, 0);
+  assert.ok(ctx.statsActHover);
+  ctx.stubDiagnostic(() => {});
+  ctx.setStatsRange('7d');
+  ctx.renderStats({ range: '7d', points: [] }, true);
+  assert.equal(ctx.statsActHover, null);
+  assert.match(element('stats-data').innerHTML, /暂无走势数据/);
+  assert.doesNotMatch(element('stats-data').innerHTML, /NaN|undefined|Infinity/);
+});
+
+test('日志级别切换、失败恢复与重置', async t => {
+  const { ctx, element, notices } = await dashboard(t);
+  const callbacks = new Map();
+  const levels = [];
+  const fake = {
+    document: { getElementById(id) {
+      const el = element(id);
+      el.addEventListener = (type, fn) => callbacks.set(id, fn);
+      return el;
+    } },
+    async fetch(url, options) {
+      if (!options?.body) return { ok: false };
+      const { level } = JSON.parse(options.body);
+      levels.push(level);
+      if (level === 'error') return { ok: false, text: async () => 'rejected' };
+      const current = level === 'reset' ? 'info' : level;
+      return { ok: true, json: async () => ({ current, configured: 'info', temporary: current !== 'info' }) };
+    }
+  };
+  Object.assign(globalThis, fake);
+  ctx.selectTab('logs');
+  assert.equal(ctx.logView, undefined);
+  await ctx.refreshPage();
+  const view = ctx.logView;
+  assert.ok(view);
+  t.after(view.stopLogStream);
+  view.stopLogStream();
+  const select = element('log-runtime-level');
+  const reset = element('btn-reset-log-level');
+  for (const value of ['debug', 'error']) {
+    select.value = value;
+    await callbacks.get('log-runtime-level')({ target: select });
+    assert.equal(select.value, 'debug');
+    assert.equal(reset.classList.contains('hidden'), false);
+  }
+  assert.match(notices[0], /rejected/);
+  await callbacks.get('btn-reset-log-level')();
+  assert.equal(select.value, 'info');
+  assert.equal(reset.classList.contains('hidden'), true);
+  assert.deepEqual(levels, ['debug', 'error', 'reset']);
 });

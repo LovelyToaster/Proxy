@@ -4,6 +4,19 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>透明代理控制台</title>
+  <script>
+    // 在样式和主模块加载前选定首帧主题。
+    (() => {
+      const root = document.documentElement;
+      let saved;
+      try { saved = localStorage.getItem('proxy_theme'); } catch { /* 禁用存储时跟随系统 */ }
+      const mode = saved === 'dark' || saved === 'light' ? saved : 'auto';
+      root.dataset.initialTheme = mode;
+      if (mode === 'dark' || (mode === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        root.className = 'dark';
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>

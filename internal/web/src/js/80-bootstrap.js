@@ -28,9 +28,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
   window.addEventListener('hashchange', () => showTab(tabFromHash(window.location.hash)));
 
-  // 恢复保存的主题
-  const saved = localStorage.getItem('proxy_theme');
-  if (saved) currentTheme = saved;
+  currentTheme = document.documentElement.dataset.initialTheme || 'auto';
   applyTheme();
 
   showTab(tabFromHash(window.location.hash));
