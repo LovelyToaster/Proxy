@@ -42,7 +42,10 @@ func TestIPCAcceptRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			// 服务停止时客户端仍需读完响应，不能共用服务端的取消信号。
+			clientCtx, finish := context.WithTimeout(t.Context(), 5*time.Second)
+			defer finish()
+			ctx, cancel := context.WithCancel(clientCtx)
 			service := &state{udp: session.NewUDP(nil)}
 			defer service.udp.Close()
 			flaky := &failingIPCListener{Listener: listener, failures: 2, err: errors.New("transient")}
@@ -63,15 +66,15 @@ func TestIPCAcceptRecovery(t *testing.T) {
 				default:
 				}
 			}()
-			if _, err := ipc.Call(ctx, dir, "status"); err != nil {
+			if _, err := ipc.Call(clientCtx, dir, "status"); err != nil {
 				t.Fatal(err)
 			}
-			_, err = ipc.Call(ctx, dir, "stop")
+			_, err = ipc.Call(clientCtx, dir, "stop")
 			if readOnly {
 				if err == nil || !strings.Contains(err.Error(), "private management endpoint") || ctx.Err() != nil {
 					t.Fatalf("read-only stop: %v, %v", err, ctx.Err())
 				}
-				if _, err := ipc.Call(ctx, dir, "status"); err != nil {
+				if _, err := ipc.Call(clientCtx, dir, "status"); err != nil {
 					t.Fatal(err)
 				}
 				return
