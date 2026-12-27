@@ -168,5 +168,14 @@ routing:
     $env:GOARCH = $previousGOARCH
     Pop-Location
     Get-ChildItem -LiteralPath $lab -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName }
+    # 默认启用统计持久化，服务退出时会在临时配置旁写入 data/stats.dat。
+    $statsFile = Join-Path $lab 'data/stats.dat'
+    if (Test-Path -LiteralPath $statsFile -PathType Leaf) {
+        Remove-Item -LiteralPath $statsFile
+    }
+    $dataDirectory = Join-Path $lab 'data'
+    if (Test-Path -LiteralPath $dataDirectory -PathType Container) {
+        [IO.Directory]::Delete($dataDirectory, $false)
+    }
     Remove-Item -LiteralPath $lab
 }
