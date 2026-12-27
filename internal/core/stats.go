@@ -120,17 +120,25 @@ func (s *state) statsLiveContext(udp session.Stats) stats.LiveContext {
 }
 
 func (s *state) Stats(rangeKey string) (stats.Report, error) {
+	report, _, err := s.queryStats(rangeKey)
+	return report, err
+}
+
+// 总览使用本次采样的活跃会话数，避免再次复制整份 UDP 计数。
+func (s *state) queryStats(rangeKey string) (stats.Report, int, error) {
 	s.sampling.Lock()
 	defer s.sampling.Unlock()
 	now := time.Now()
 	udp := s.udpStats()
 	snap := s.statsSnapshot(udp)
 	live := s.statsLiveContext(udp)
-	if s.statsStore == nil {
-		fallback := stats.NewStore(stats.Options{StartedAt: s.startedAt, RetentionDays: 1, PersistEnabled: false})
-		return fallback.Query(stats.RangeSession, now, snap, live)
+	store := s.statsStore
+	if store == nil {
+		store = stats.NewStore(stats.Options{StartedAt: s.startedAt, RetentionDays: 1})
+		rangeKey = stats.RangeSession
 	}
-	return s.statsStore.Query(rangeKey, now, snap, live)
+	report, err := store.Query(rangeKey, now, snap, live)
+	return report, udp.Active, err
 }
 
 func (s *state) collectStats() time.Time {

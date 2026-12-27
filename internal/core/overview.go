@@ -12,7 +12,7 @@ import (
 )
 
 func (s *state) Overview() (web.OverviewData, error) {
-	rep, err := s.Stats(stats.Range24H)
+	rep, activeUDP, err := s.queryStats(stats.Range24H)
 	if err != nil {
 		return web.OverviewData{}, err
 	}
@@ -54,7 +54,6 @@ func (s *state) Overview() (web.OverviewData, error) {
 		}
 	}
 
-	udpLive := s.udp.Stats()
 	udp := session.Stats{
 		Drops: session.Drops{
 			InvalidInput: summary.UDP.Drops.InvalidInput,
@@ -74,7 +73,7 @@ func (s *state) Overview() (web.OverviewData, error) {
 		PendingBytes:   summary.UDP.PendingBytes,
 		PendingLimit:   summary.UDP.PendingLimit,
 		BudgetDropped:  summary.UDP.Drops.Budget,
-		Active:         udpLive.Active,
+		Active:         activeUDP,
 		Dropped:        summary.UDP.Dropped,
 		Failed:         summary.UDP.FailuresTotal,
 		Opened:         udpOpened,
@@ -110,7 +109,7 @@ func (s *state) Overview() (web.OverviewData, error) {
 		dnsOverview.NegativeNoSOA = summary.DNS.NegativeNoSOA
 		dnsOverview.SystemBypass = summary.DNS.SystemBypass
 		if dnsEngine != nil {
-			dnsOverview.Cached = dnsEngine.Status().Cached
+			dnsOverview.Cached = dnsEngine.CachedEntries()
 		}
 		dnsOverview.MaxEntries = dnsMaxEntries
 		if dnsOverview.MaxEntries == 0 {

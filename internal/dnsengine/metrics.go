@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"time"
-
 )
 
 type upstreamCounter struct {
@@ -105,6 +104,16 @@ type Status struct {
 	Failures             uint64            `json:"failures"`
 	Latency              LatencyStats      `json:"latency"`
 	UpstreamRequests     map[string]uint64 `json:"upstream_requests"`
+}
+
+// CachedEntries reads only the live cache size without sampling counters again.
+func (e *Engine) CachedEntries() int {
+	if e == nil {
+		return 0
+	}
+	e.policyMu.RLock()
+	defer e.policyMu.RUnlock()
+	return e.cache.size()
 }
 
 func (e *Engine) Status() Status {
