@@ -352,3 +352,18 @@ func TestNetworkDefaultsAndTCPKeepAliveConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateConfigKeysRejected(t *testing.T) {
+	for name, prefix := range map[string]string{
+		"top-level": "version: 1\nversion: 1\n",
+		"capture":   "capture: {mode: off, mode: off}\n",
+		"nested":    "stats: {persist: {sync_interval: 0s, sync_interval: 1h}}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := loadText(t, prefix+minimalDNS)
+			if err == nil || !strings.Contains(err.Error(), "already defined") {
+				t.Fatalf("expected duplicate key rejection, got %v", err)
+			}
+		})
+	}
+}

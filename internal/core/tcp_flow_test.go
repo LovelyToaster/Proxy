@@ -5,19 +5,22 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"proxy.local/m0/internal/capture"
 	"proxy.local/m0/internal/config"
+	"proxy.local/m0/internal/dnsengine"
 	"proxy.local/m0/internal/routing"
 )
 
 func TestTCPFlowLifetimeRelease(t *testing.T) {
-	for _, step := range []string{"routing failure", "connection limit", "prepare failure", "dial failure", "normal exit", "shutdown"} {
+	for _, step := range []string{"routing failure", "connection limit", "prepare failure", "dial failure", "normal exit", "shutdown", "IPv4 fallback"} {
 		t.Run(step, func(t *testing.T) {
 			echo := startEchoIPv4(t)
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -42,10 +45,35 @@ func TestTCPFlowLifetimeRelease(t *testing.T) {
 			}
 			defer routes.Close()
 			s := state{cfg: cfg, routes: routes, active: make(map[uint64]connection), connected: make(map[string]uint64)}
+			if step == "IPv4 fallback" {
+				up := startMockDNSUDP(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+					r := new(dns.Msg).SetReply(q)
+					rr := "AAAA ::1"
+					if q.Question[0].Qtype == dns.TypeA {
+						rr = "A 127.0.0.1"
+					}
+					record, _ := dns.NewRR("release.test. 60 IN " + rr)
+					r.Answer = []dns.RR{record}
+					_ = w.WriteMsg(r)
+				}))
+				cfg.DNS = config.DNS{
+					Enabled: true, Timeout: time.Second,
+					Upstreams: map[string]config.DNSUpstream{"up": {Type: "udp", Address: up.String()}},
+					Rules:     []config.DNSRule{{Upstream: "up"}},
+				}
+				s.dns, err = dnsengine.New(cfg.DNS, net.Dialer{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.dns.Close()
+				s.dns.ServeDNS(nopResponseWriter{}, new(dns.Msg).SetQuestion("release.test.", dns.TypeAAAA))
+				echo = netip.AddrPortFrom(netip.IPv6Loopback(), echo.Port())
+			}
 			s.snap.Store(s.buildRouteSnapshot(cfg, routes, 1))
 			if step == "connection limit" {
 				s.active[1] = connection{}
 			}
+			initialActive := len(s.active)
 			released := make(chan struct{})
 			var releaseCount atomic.Int32
 			entry := capture.Listener{Listener: listener, AcquireTCP: func(*net.TCPConn) (capture.TCPFlow, error) {
@@ -56,6 +84,14 @@ func TestTCPFlowLifetimeRelease(t *testing.T) {
 				}}, nil
 			}}
 			entry.PrepareDialer = func(_ *net.TCPConn, d net.Dialer) (net.Dialer, error) {
+				if step == "IPv4 fallback" {
+					d.Control = func(network, _ string, _ syscall.RawConn) error {
+						if network == "tcp6" {
+							return errors.New("test IPv6 failure")
+						}
+						return nil
+					}
+				}
 				if step == "prepare failure" {
 					return d, errors.New("test prepare failure")
 				}
@@ -86,8 +122,8 @@ func TestTCPFlowLifetimeRelease(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer client.Close()
-			if step == "normal exit" || step == "shutdown" {
-				_ = client.SetDeadline(time.Now().Add(time.Second))
+			if step == "normal exit" || step == "shutdown" || step == "IPv4 fallback" {
+				_ = client.SetDeadline(time.Now().Add(3 * time.Second))
 				want := []byte("held")
 				if _, err := client.Write(want); err != nil {
 					t.Fatal(err)
@@ -112,6 +148,12 @@ func TestTCPFlowLifetimeRelease(t *testing.T) {
 			}
 			listener.Close()
 			<-stopped
+			if len(s.active) != initialActive {
+				t.Fatalf("active connections: got %d, want %d", len(s.active), initialActive)
+			}
+			if step == "IPv4 fallback" && (s.ipv6Fallbacks.Load() != 1 || s.tcpIPv4.Load() != 1) {
+				t.Fatal("expected one IPv4 fallback connection")
+			}
 			if n := releaseCount.Load(); n != 1 {
 				t.Fatalf("TCP flow released %d times", n)
 			}
