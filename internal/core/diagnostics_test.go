@@ -157,7 +157,7 @@ func TestReadOnlyIPCClosesSlowClients(t *testing.T) {
 	defer listener.Close()
 	service := &state{}
 	done := make(chan struct{})
-	go func() { service.serveIPC(ctx, listener, "", cancel, true); close(done) }()
+	go func() { service.serveIPC(ctx, listener, "", cancel, true, nil); close(done) }()
 	slow, err := net.Dial("tcp", listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
