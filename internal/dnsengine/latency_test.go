@@ -33,11 +33,11 @@ func TestEngineLatencyEmptyAndRound(t *testing.T) {
 }
 
 func TestEngineLatencyCategoriesAndFallbackStale(t *testing.T) {
-	var failNext bool
+	const failureName = "fail.latency.test."
 	mock := &mockUpstream{
 		fn: func(req *dns.Msg) (*dns.Msg, error) {
 			time.Sleep(15 * time.Millisecond)
-			if failNext {
+			if req.Question[0].Name == failureName {
 				return nil, errors.New("upstream timeout")
 			}
 			resp := new(dns.Msg).SetReply(req)
@@ -53,6 +53,7 @@ func TestEngineLatencyCategoriesAndFallbackStale(t *testing.T) {
 		serveTTL: 5,
 	}
 	e := newTestEngine(mock, staleOpts)
+	defer e.Close()
 
 	// 1. Upstream query
 	reqFresh := new(dns.Msg).SetQuestion("fresh.latency.test.", dns.TypeA)
@@ -80,11 +81,8 @@ func TestEngineLatencyCategoriesAndFallbackStale(t *testing.T) {
 		t.Fatalf("expected NOERROR on stale hit, got %s", dns.RcodeToString[resp.Rcode])
 	}
 
-	// 4. Upstream failure with stale fallback (stale beyond direct stale window? No, expired past fresh, wait:
-	// put an entry that is stale AFTER miss? To trigger fallback stale on miss, cache entry isn't stale on initial check,
-	// or simply test normal failure first, and test stale fallback race via direct miss path.)
-	failNext = true
-	reqFail := new(dns.Msg).SetQuestion("fail.latency.test.", dns.TypeA)
+	// Only this query fails, regardless of when the stale entry refreshes.
+	reqFail := new(dns.Msg).SetQuestion(failureName, dns.TypeA)
 	resp = e.handle(reqFail)
 	if resp.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("expected SERVFAIL, got %s", dns.RcodeToString[resp.Rcode])
