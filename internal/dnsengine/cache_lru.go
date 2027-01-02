@@ -112,12 +112,23 @@ func (c *lruCache) upsertExpiry(entry *lruEntry) {
 	c.expiry.upsert(&entry.exp, entry, expAt, finite)
 }
 
+func (c *lruCache) delete(key cacheKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem := c.items[key]; elem != nil {
+		c.remove(elem)
+	}
+}
+
 func (c *lruCache) put(key cacheKey, response *dns.Msg, now time.Time) putRejectReason {
 	if c.max <= 0 {
 		return rejectUncacheable
 	}
 	value, reason := prepareCacheValue(key, response, now, c.negativeTTL)
 	if reason != rejectNone {
+		if isValidResponseForCache(response) {
+			c.delete(key)
+		}
 		return reason
 	}
 	c.mu.Lock()

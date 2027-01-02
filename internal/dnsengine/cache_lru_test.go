@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 func assertLRUInvariants(t *testing.T, c *lruCache) {
@@ -161,4 +163,61 @@ func TestLRUOverwriteNetDeltaAndByteLimitMultiEvict(t *testing.T) {
 	if cRestored.size() != 0 || cRestored.bytes != 0 || cRestored.expiry.len() != 0 {
 		t.Fatalf("clear did not reset LRU state")
 	}
+}
+
+func TestLRUPutValidUncacheableEvictsAndKeepsInvariants(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	stale := staleOptions{enabled: true, staleTTL: time.Hour, serveTTL: 5}
+	c := newLRUCache(4, stale)
+
+	f1 := makeCacheFixture("lru-ttl0.test.", 60, false)
+	f2 := makeCacheFixture("lru-nodata.test.", 60, false)
+	f3 := makeCacheFixture("lru-keep.test.", 60, false)
+	for _, f := range []cacheFixture{f1, f2, f3} {
+		if reason := c.put(f.key, f.resp, t0); reason != rejectNone {
+			t.Fatalf("seed put %s: %v", f.key.question.Name, reason)
+		}
+	}
+	assertLRUInvariants(t, c)
+
+	// Valid TTL=0 evicts stale entry.
+	if reason := c.put(f1.key, makeCacheFixture("lru-ttl0.test.", 0, false).resp, t0.Add(2*time.Minute)); reason != rejectUncacheable {
+		t.Fatalf("ttl0 put reason = %v, want rejectUncacheable", reason)
+	}
+	if _, st := c.get(f1.key, f1.req, t0.Add(2*time.Minute)); st != entryMiss {
+		t.Fatalf("expected evicted entry to miss, got %v", st)
+	}
+	assertLRUInvariants(t, c)
+
+	// Valid NODATA without SOA (negativeTTL=0) evicts stale entry.
+	nodata := new(dns.Msg).SetReply(f2.req)
+	if reason := c.put(f2.key, nodata, t0.Add(2*time.Minute)); reason != rejectNoSOA {
+		t.Fatalf("nodata put reason = %v, want rejectNoSOA", reason)
+	}
+	if _, st := c.get(f2.key, f2.req, t0.Add(2*time.Minute)); st != entryMiss {
+		t.Fatalf("expected evicted nodata key to miss, got %v", st)
+	}
+	assertLRUInvariants(t, c)
+
+	// Truncated / REFUSED / ECS responses preserve existing stale entry.
+	truncated := makeCacheFixture("lru-keep.test.", 0, false).resp
+	truncated.Truncated = true
+	refused := new(dns.Msg).SetRcode(f3.req, dns.RcodeRefused)
+	ecsResp := makeCacheFixture("lru-keep.test.", 0, false).resp
+	ecsResp.SetEdns0(1232, false)
+	ecsResp.IsEdns0().Option = append(ecsResp.IsEdns0().Option, &dns.EDNS0_SUBNET{
+		Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{192, 0, 2, 0},
+	})
+	for _, resp := range []*dns.Msg{truncated, refused, ecsResp} {
+		if reason := c.put(f3.key, resp, t0.Add(2*time.Minute)); reason != rejectUncacheable {
+			t.Fatalf("invalid put reason = %v, want rejectUncacheable", reason)
+		}
+		if _, st := c.get(f3.key, f3.req, t0.Add(2*time.Minute)); st != entryStale {
+			t.Fatalf("invalid response unexpectedly evicted stale entry: state=%v", st)
+		}
+	}
+	if c.size() != 1 {
+		t.Fatalf("expected 1 preserved entry, got %d", c.size())
+	}
+	assertLRUInvariants(t, c)
 }

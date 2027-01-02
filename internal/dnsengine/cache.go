@@ -66,6 +66,7 @@ type cacheOptions struct {
 type dnsCache interface {
 	get(key cacheKey, query *dns.Msg, now time.Time) (*dns.Msg, entryState)
 	put(key cacheKey, response *dns.Msg, now time.Time) putRejectReason
+	delete(key cacheKey)
 	clear()
 	keys() []cacheKey
 	retain(keys map[cacheKey]struct{}) (kept, removed int)
@@ -184,35 +185,51 @@ func hasDNSCookie(query *dns.Msg) bool {
 	return false
 }
 
-func cacheTTL(response *dns.Msg, qtype uint16, negativeTTL uint32) (uint32, putRejectReason) {
+func isValidResponseForCache(response *dns.Msg) bool {
 	if response.Truncated || (response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError) {
-		return 0, rejectUncacheable
+		return false
 	}
 	// Cached responses must not carry client-specific EDNS data or transaction authentication.
 	for _, rr := range response.Extra {
 		if opt, ok := rr.(*dns.OPT); ok && hasClientSpecificEDNS(opt) {
-			return 0, rejectUncacheable
+			return false
 		}
 		if rr.Header().Rrtype == dns.TypeTSIG || rr.Header().Rrtype == dns.TypeSIG {
-			return 0, rejectUncacheable
+			return false
 		}
+	}
+	return true
+}
+
+func cacheTTL(response *dns.Msg, qtype uint16, negativeTTL uint32) (uint32, putRejectReason) {
+	if !isValidResponseForCache(response) {
+		return 0, rejectUncacheable
 	}
 	ttl := uint32(86400)
 	if isNegativeResponse(response, qtype) {
-		var negative uint32
+		var (
+			hasSOA   bool
+			negative uint32
+		)
 		for _, rr := range response.Ns {
 			if soa, ok := rr.(*dns.SOA); ok {
+				hasSOA = true
 				negative = min(soa.Hdr.Ttl, soa.Minttl)
 				break
 			}
 		}
-		if negative == 0 {
+		if !hasSOA {
 			if negativeTTL == 0 {
 				return 0, rejectNoSOA
 			}
 			negative = negativeTTL
-		} else if negativeTTL > 0 {
-			negative = min(negative, negativeTTL)
+		} else {
+			if negative == 0 {
+				return 0, rejectUncacheable
+			}
+			if negativeTTL > 0 {
+				negative = min(negative, negativeTTL)
+			}
 		}
 		ttl = min(ttl, negative)
 	}

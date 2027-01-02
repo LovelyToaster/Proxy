@@ -174,12 +174,30 @@ func (c *arcCache) get(key cacheKey, query *dns.Msg, now time.Time) (*dns.Msg, e
 	return msg, state
 }
 
+func (c *arcCache) delete(key cacheKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, exists := c.items[key]
+	if !exists {
+		return
+	}
+	loc := elem.Value.(*arcEntry).loc
+	if loc == locB1 || loc == locB2 {
+		c.removeGhost(elem)
+	} else {
+		c.removeCachedElement(elem)
+	}
+}
+
 func (c *arcCache) put(key cacheKey, response *dns.Msg, now time.Time) putRejectReason {
 	if c.c <= 0 {
 		return rejectUncacheable
 	}
 	val, reason := prepareCacheValue(key, response, now, c.negativeTTL)
 	if reason != rejectNone {
+		if isValidResponseForCache(response) {
+			c.delete(key)
+		}
 		return reason
 	}
 

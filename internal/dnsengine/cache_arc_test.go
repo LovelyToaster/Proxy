@@ -689,3 +689,82 @@ func TestARCGhostHitStillAdaptsPAndPrefersExpired(t *testing.T) {
 		}
 	}
 }
+
+func TestARCPutValidUncacheableEvictsAndKeepsInvariants(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	stale := staleOptions{enabled: true, staleTTL: time.Hour, serveTTL: 5}
+	c := newARCCache(4, stale)
+
+	// 1. Seed entries in T1 and T2; promote t2Item to T2.
+	t1Item := makeCacheFixture("arc-t1.test.", 60, false)
+	t2Item := makeCacheFixture("arc-t2.test.", 60, false)
+	keepItem := makeCacheFixture("arc-keep.test.", 60, false)
+	for _, f := range []cacheFixture{t1Item, t2Item, keepItem} {
+		if reason := c.put(f.key, f.resp, t0); reason != rejectNone {
+			t.Fatalf("seed put %s: %v", f.key.question.Name, reason)
+		}
+	}
+	if _, st := c.get(t2Item.key, t2Item.req, t0.Add(time.Second)); st != entryFresh {
+		t.Fatalf("promote t2Item failed: %v", st)
+	}
+	assertARCInvariants(t, c)
+	pBefore := c.p
+
+	// 2. TTL=0 valid response evicts T1 entry without polluting ghosts or changing p.
+	ttl0 := makeCacheFixture("arc-t1.test.", 0, false)
+	if reason := c.put(t1Item.key, ttl0.resp, t0.Add(2*time.Minute)); reason != rejectUncacheable {
+		t.Fatalf("ttl0 put reason = %v, want rejectUncacheable", reason)
+	}
+	if _, st := c.get(t1Item.key, t1Item.req, t0.Add(2*time.Minute)); st != entryMiss {
+		t.Fatalf("expected evicted T1 entry to miss, got %v", st)
+	}
+	if c.p != pBefore || c.b1.Len() != 0 || c.b2.Len() != 0 {
+		t.Fatalf("eviction should not touch ghosts or p: p=%f b1=%d b2=%d", c.p, c.b1.Len(), c.b2.Len())
+	}
+	assertARCInvariants(t, c)
+
+	// 3. NODATA without SOA when negativeTTL=0 evicts T2 entry.
+	nodata := new(dns.Msg).SetReply(t2Item.req)
+	if reason := c.put(t2Item.key, nodata, t0.Add(2*time.Minute)); reason != rejectNoSOA {
+		t.Fatalf("nodata put reason = %v, want rejectNoSOA", reason)
+	}
+	if _, st := c.get(t2Item.key, t2Item.req, t0.Add(2*time.Minute)); st != entryMiss {
+		t.Fatalf("expected evicted T2 entry to miss, got %v", st)
+	}
+	assertARCInvariants(t, c)
+
+	// 4. Oversized valid response (>16 KiB) evicts existing entry.
+	oversized := makeLargeCacheFixture("arc-keep.test.", 60, 17000)
+	if reason := c.put(keepItem.key, oversized.resp, t0.Add(2*time.Minute)); reason != rejectUncacheable {
+		t.Fatalf("oversized put reason = %v, want rejectUncacheable", reason)
+	}
+	if _, st := c.get(keepItem.key, keepItem.req, t0.Add(2*time.Minute)); st != entryMiss {
+		t.Fatalf("expected evicted oversized key to miss, got %v", st)
+	}
+	if c.size() != 0 || c.bytes != 0 {
+		t.Fatalf("expected empty cache after evictions, size=%d bytes=%d", c.size(), c.bytes)
+	}
+	assertARCInvariants(t, c)
+
+	// 5. Invalid/error/client-specific responses must NOT evict existing entry.
+	if reason := c.put(keepItem.key, keepItem.resp, t0); reason != rejectNone {
+		t.Fatalf("re-seed keepItem: %v", reason)
+	}
+	truncated := makeCacheFixture("arc-keep.test.", 0, false).resp
+	truncated.Truncated = true
+	refused := new(dns.Msg).SetRcode(keepItem.req, dns.RcodeRefused)
+	ecsResp := makeCacheFixture("arc-keep.test.", 0, false).resp
+	ecsResp.SetEdns0(1232, false)
+	ecsResp.IsEdns0().Option = append(ecsResp.IsEdns0().Option, &dns.EDNS0_SUBNET{
+		Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 24, Address: []byte{192, 0, 2, 0},
+	})
+	for _, resp := range []*dns.Msg{truncated, refused, ecsResp} {
+		if reason := c.put(keepItem.key, resp, t0.Add(2*time.Minute)); reason != rejectUncacheable {
+			t.Fatalf("invalid put reason = %v, want rejectUncacheable", reason)
+		}
+		if _, st := c.get(keepItem.key, keepItem.req, t0.Add(2*time.Minute)); st != entryStale {
+			t.Fatalf("invalid response unexpectedly evicted stale entry: state=%v", st)
+		}
+	}
+	assertARCInvariants(t, c)
+}
