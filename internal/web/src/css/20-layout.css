@@ -193,7 +193,6 @@
 .diagnostic-panel progress::-webkit-progress-value { background: var(--bar-fill); }
 .diagnostic-panel progress::-moz-progress-bar { background: var(--bar-fill); }
 .diagnostics .metric-card { min-width: 0; }
-.diagnostics .metric-value { overflow-wrap: anywhere; }
 .diagnostic-chart { display: flex; gap: 8px; }
 .chart-scale, .chart-times {
   display: flex;

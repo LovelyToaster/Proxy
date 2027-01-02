@@ -69,6 +69,46 @@ function showInitialLoadError() {
   }
 }
 
+function renderMetricValue(elem, mainText, unitText = '', warn = false) {
+  if (!elem) return;
+  const numText = mainText === null || mainText === undefined ? '' : String(mainText);
+  const numCls = warn ? 'metric-num is-warn' : 'metric-num';
+  const unitHtml = unitText ? `<span class="metric-unit">${escapeHtml(String(unitText))}</span>` : '';
+  elem.innerHTML = `<span class="${numCls}">${escapeHtml(numText)}</span>${unitHtml}`;
+}
+
+function updateCapacityIndicator(pctElem, barElem, fillElem, current, limit, options = {}) {
+  const { isDns = false, show = true } = options;
+  const valid = show && Number.isFinite(limit) && limit > 0;
+  if (!valid) {
+    if (pctElem) {
+      pctElem.hidden = true;
+      pctElem.classList.toggle('is-warn', false);
+      pctElem.classList.toggle('is-error', false);
+    }
+    if (barElem) barElem.hidden = true;
+    if (fillElem) fillElem.style.width = '0%';
+    return;
+  }
+  const safeCurrent = Math.max(0, Number(current) || 0);
+  const pct = Math.min(100, (safeCurrent / limit) * 100);
+  const isError = !isDns && pct >= 90;
+  const isWarn = !isDns && !isError && pct >= 75;
+  if (pctElem) {
+    pctElem.hidden = false;
+    pctElem.innerText = `${pct.toFixed(1)}%`;
+    pctElem.classList.toggle('is-warn', isWarn);
+    pctElem.classList.toggle('is-error', isError);
+  }
+  if (barElem) barElem.hidden = false;
+  if (fillElem) {
+    fillElem.style.width = `${pct.toFixed(1)}%`;
+    fillElem.classList.toggle('is-dns', isDns);
+    fillElem.classList.toggle('is-warn', isWarn);
+    fillElem.classList.toggle('is-error', isError);
+  }
+}
+
 function renderOverview(data, forceRender = false) {
   if (!data) return;
   lastOverviewData = data;
@@ -79,44 +119,75 @@ function renderOverview(data, forceRender = false) {
 
   // 卡片 1: 实际驱动
   const driverElem = document.getElementById('metric-driver');
+  const driverStatusElem = document.getElementById('metric-driver-status');
   const scopeElem = document.getElementById('metric-scope');
-  if (driverElem) {
-    driverElem.innerText = data.capture_state === 'waiting_upstream'
-      ? '接管已暂停，等待本机上游'
-      : data.driver || '关闭';
+  const waitingUpstream = data.capture_state === 'waiting_upstream';
+  const driverText = data.driver || '关闭';
+  const captureOff = data.capture_state === 'off' || (!data.capture_state && (!data.driver || driverText === '关闭'));
+  renderMetricValue(driverElem, waitingUpstream ? '等待上游' : driverText, '', waitingUpstream);
+  if (driverStatusElem) {
+    driverStatusElem.hidden = false;
+    driverStatusElem.classList.toggle('is-warn', waitingUpstream);
+    driverStatusElem.classList.toggle('is-error', false);
+    if (waitingUpstream) {
+      driverStatusElem.innerHTML = '<span class="status-dot is-warn"></span><span>已暂停</span>';
+    } else if (captureOff) {
+      driverStatusElem.innerHTML = '<span class="status-dot"></span><span>未启用</span>';
+    } else {
+      driverStatusElem.innerHTML = '<span class="status-dot is-ok"></span><span>运行中</span>';
+    }
   }
-  if (scopeElem) scopeElem.innerText = `范围：${data.scope || '未启用'}`;
+  if (scopeElem) {
+    const scopeText = data.scope || '未启用';
+    scopeElem.innerText = waitingUpstream ? `接管已暂停 · 范围：${scopeText}` : `范围：${scopeText}`;
+  }
 
-  // 卡片 2: TCP 连接
+  // 卡片 2: 活跃 TCP 连接
   const tcpElem = document.getElementById('metric-tcp');
+  const tcpPctElem = document.getElementById('metric-tcp-pct');
+  const tcpBarElem = document.getElementById('metric-tcp-bar');
+  const tcpBarFillElem = document.getElementById('metric-tcp-bar-fill');
   const tcpSubElem = document.getElementById('metric-tcp-sub');
   const tcpErrors = data.tcp_errors || {};
   const tcpFailures = (tcpErrors.limit_rejected || 0) + (tcpErrors.routing_failed || 0) +
     (tcpErrors.prepare_failed || 0) + (tcpErrors.dial_failed || 0) + (tcpErrors.relay_failed || 0);
-  if (tcpElem) tcpElem.innerText = `${data.active_tcp || 0} 个活跃 / 上限 ${data.max_tcp || 256}`;
+  const activeTCP = data.active_tcp || 0;
+  const maxTCP = Number.isFinite(data.max_tcp) ? data.max_tcp : 256;
+  renderMetricValue(tcpElem, activeTCP.toLocaleString(), maxTCP > 0 ? `/ ${maxTCP.toLocaleString()}` : '');
+  updateCapacityIndicator(tcpPctElem, tcpBarElem, tcpBarFillElem, activeTCP, maxTCP);
   if (tcpSubElem) tcpSubElem.innerText = `总失败 ${tcpFailures.toLocaleString()} 次`;
 
   // 卡片 3: UDP 传输
   const udpSessionsElem = document.getElementById('metric-udp-sessions');
   const udpDropsElem = document.getElementById('metric-udp-drops');
   if (data.udp_stats) {
-    if (udpSessionsElem) udpSessionsElem.innerText = `${data.udp_stats.active || 0} 会话`;
+    renderMetricValue(udpSessionsElem, (data.udp_stats.active || 0).toLocaleString(), '会话');
     const drops = (data.udp_stats.dropped || 0) + (data.udp_stats.kernel_dropped || 0) + (data.udp_stats.capture_dropped || 0);
     if (udpDropsElem) udpDropsElem.innerText = `总丢包 ${drops.toLocaleString()}`;
   }
 
   // 卡片 4: DNS 缓存
   const dnsCachedElem = document.getElementById('metric-dns-cached');
+  const dnsPctElem = document.getElementById('metric-dns-pct');
+  const dnsBarElem = document.getElementById('metric-dns-bar');
+  const dnsBarFillElem = document.getElementById('metric-dns-bar-fill');
   const dnsSubElem = document.getElementById('metric-dns-sub');
   if (data.dns_stats) {
-    const cached = data.dns_stats.cached || 0;
-    const maxEntries = data.dns_stats.max_entries || 4096;
-    const hitRate = data.dns_stats.hit_rate || '0%';
-    const queries = data.dns_stats.queries || 0;
-    const latency = data.dns_stats.latency || {};
-    const overallLatency = formatLatencyMs(latency.overall_ms, queries);
-    if (dnsCachedElem) dnsCachedElem.innerText = `${cached} 条 / ${maxEntries} 条`;
-    if (dnsSubElem) dnsSubElem.innerText = `命中率 ${hitRate} · 平均延迟 ${overallLatency}`;
+    if (data.dns_stats.enabled === false) {
+      renderMetricValue(dnsCachedElem, '未启用');
+      updateCapacityIndicator(dnsPctElem, dnsBarElem, dnsBarFillElem, 0, 0, { isDns: true, show: false });
+      if (dnsSubElem) dnsSubElem.innerText = 'DNS 服务未启用';
+    } else {
+      const cached = data.dns_stats.cached || 0;
+      const maxEntries = Number.isFinite(data.dns_stats.max_entries) ? data.dns_stats.max_entries : 4096;
+      const hitRate = data.dns_stats.hit_rate || '0%';
+      const queries = data.dns_stats.queries || 0;
+      const latency = data.dns_stats.latency || {};
+      const overallLatency = formatLatencyMs(latency.overall_ms, queries);
+      renderMetricValue(dnsCachedElem, cached.toLocaleString(), maxEntries > 0 ? `/ ${maxEntries.toLocaleString()} 条` : '条');
+      updateCapacityIndicator(dnsPctElem, dnsBarElem, dnsBarFillElem, cached, maxEntries, { isDns: true });
+      if (dnsSubElem) dnsSubElem.innerText = `命中率 ${hitRate} · 平均延迟 ${overallLatency}`;
+    }
   }
 
   // 出站分流统计（带进度横条，按数量降序排列）

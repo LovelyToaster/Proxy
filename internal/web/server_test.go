@@ -146,6 +146,9 @@ func TestWebServer(t *testing.T) {
 		if !strings.Contains(recCSS.Body.String(), ".legend-latency") {
 			t.Fatalf("expected .legend-latency style in style.css")
 		}
+		if !strings.Contains(recCSS.Body.String(), ".overview-grid-3") || !strings.Contains(recCSS.Body.String(), "@container content-area") {
+			t.Fatalf("expected responsive container query styles in style.css")
+		}
 
 		recJS := httptest.NewRecorder()
 		reqJS := httptest.NewRequest(http.MethodGet, "/app.js", nil)
@@ -155,6 +158,9 @@ func TestWebServer(t *testing.T) {
 		}
 		if !strings.Contains(recJS.Body.String(), "formatLatencyMs") {
 			t.Fatalf("expected formatLatencyMs helper in app.js")
+		}
+		if !strings.Contains(recJS.Body.String(), "renderMetricValue") {
+			t.Fatalf("expected renderMetricValue helper in app.js")
 		}
 
 		etag := rec.Header().Get("ETag")

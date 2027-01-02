@@ -107,10 +107,16 @@ function formatBytes(bytes) {
   return Number.isFinite(bytes) ? (bytes / 1048576).toFixed(1) + ' MiB' : '不可用';
 }
 
-function diagnosticCard(label, value, sub = '') {
-  return '<div class="metric-card"><div class="metric-label">' + label +
-    '</div><div class="metric-value">' + value + '</div>' +
-    (sub ? '<div class="metric-sub">' + sub + '</div>' : '') + '</div>';
+function formatBytesParts(bytes) {
+  return Number.isFinite(bytes) ? [(bytes / 1048576).toFixed(1), 'MiB'] : ['不可用', ''];
+}
+
+function diagnosticCard(label, value, sub = '', unit = '') {
+  const numText = value === null || value === undefined ? '' : String(value);
+  const unitHtml = unit ? '<span class="metric-unit">' + escapeHtml(String(unit)) + '</span>' : '';
+  return '<div class="metric-card"><div class="metric-head"><div class="metric-label">' + escapeHtml(String(label)) +
+    '</div></div><div class="metric-value"><span class="metric-num">' + escapeHtml(numText) + '</span>' + unitHtml + '</div>' +
+    (sub ? '<div class="metric-sub">' + escapeHtml(String(sub)) + '</div>' : '') + '</div>';
 }
 
 function diagnosticRow(label, value, unit, highlight = false) {

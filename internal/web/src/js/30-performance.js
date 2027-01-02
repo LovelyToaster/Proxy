@@ -188,11 +188,15 @@ function moveChartTooltip(event, tipId, wrapId) {
 
 function renderPerformance(data) {
   recordPerformance(data);
-  const cpu = Number.isFinite(data.cpu_percent) ? data.cpu_percent.toFixed(1) + '%'
-    : data.cpu_state === 'sampling' ? '采样中' : '不可用';
+  const cpuAvailable = Number.isFinite(data.cpu_percent);
+  const cpuVal = cpuAvailable ? data.cpu_percent.toFixed(1) : (data.cpu_state === 'sampling' ? '采样中' : '不可用');
+  const cpuUnit = cpuAvailable ? '%' : '';
+  const [rssVal, rssUnit] = formatBytesParts(data.rss_bytes);
+  const [heapVal, heapUnit] = formatBytesParts(data.heap_bytes);
   document.getElementById('performance-data').innerHTML = '<div class="overview-grid">' +
-    diagnosticCard('进程 CPU', cpu) + diagnosticCard('常驻内存', formatBytes(data.rss_bytes)) +
-    diagnosticCard('Go 堆使用量', formatBytes(data.heap_bytes)) +
+    diagnosticCard('进程 CPU', cpuVal, '', cpuUnit) +
+    diagnosticCard('常驻内存', rssVal, '', rssUnit) +
+    diagnosticCard('Go 堆使用量', heapVal, '', heapUnit) +
     diagnosticCard('协程数', diagnosticValue(data.goroutines)) + '</div>' +
     '<p class="diagnostic-meta">运行时长 ' + formatUptime(data.uptime_seconds) + ' · 最近采样 ' + localTime(data.sampled_at) + '</p>' +
     '<div class="dashboard-grid">' +

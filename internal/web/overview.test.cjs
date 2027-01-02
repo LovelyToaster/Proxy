@@ -150,23 +150,86 @@ test('总览是默认页，异常锚点兼容跳转到统计页', async t => {
   assert.doesNotMatch(html, /nav-errors|查看异常|udp-budget/);
 });
 
-test('总览卡片展示 TCP 活跃与上限、总失败及 UDP 总丢包', async t => {
+test('总览卡片展示分层主值、状态圆点、容量占比与总丢包', async t => {
   const { ctx, element } = await dashboard(t, false);
   ctx.renderOverview({
     stats_range: 'session',
     driver: 'WinDivert',
+    capture_state: 'active',
     scope: '全局透明接管',
     active_tcp: 46,
     max_tcp: 1024,
     tcp_errors: { limit_rejected: 2, routing_failed: 1, prepare_failed: 0, dial_failed: 3, relay_failed: 4 },
     udp_stats: { active: 91, dropped: 5, kernel_dropped: 2, capture_dropped: 1 },
-    dns_stats: { cached: 10, max_entries: 4096, hit_rate: '50%', queries: 0 }
+    dns_stats: { enabled: true, cached: 3929, max_entries: 4096, hit_rate: '91.4%', queries: 100 }
   }, true);
   assert.match(element('overview-range').textContent, /本次运行/);
-  assert.equal(element('metric-tcp').innerText, '46 个活跃 / 上限 1024');
+  assert.equal(element('metric-driver').innerHTML, '<span class="metric-num">WinDivert</span>');
+  assert.equal(element('metric-driver-status').hidden, false);
+  assert.match(element('metric-driver-status').innerHTML, /status-dot is-ok[\s\S]*运行中/);
+  assert.equal(element('metric-scope').innerText, '范围：全局透明接管');
+  assert.equal(element('metric-tcp').innerHTML, '<span class="metric-num">46</span><span class="metric-unit">/ 1,024</span>');
+  assert.equal(element('metric-tcp-pct').hidden, false);
+  assert.equal(element('metric-tcp-pct').innerText, '4.5%');
+  assert.equal(element('metric-tcp-bar').hidden, false);
+  assert.equal(element('metric-tcp-bar-fill').style.width, '4.5%');
   assert.equal(element('metric-tcp-sub').innerText, '总失败 10 次');
-  assert.equal(element('metric-udp-sessions').innerText, '91 会话');
+  assert.equal(element('metric-udp-sessions').innerHTML, '<span class="metric-num">91</span><span class="metric-unit">会话</span>');
   assert.equal(element('metric-udp-drops').innerText, '总丢包 8');
+  assert.equal(element('metric-dns-cached').innerHTML, '<span class="metric-num">3,929</span><span class="metric-unit">/ 4,096 条</span>');
+  assert.equal(element('metric-dns-pct').hidden, false);
+  assert.equal(element('metric-dns-pct').innerText, '95.9%');
+  assert.equal(element('metric-dns-bar-fill').style.width, '95.9%');
+  assert.equal(element('metric-dns-bar-fill').classList.contains('is-error'), false);
+});
+
+test('总览卡片处理等待上游、高负载阈值、零上限与 DNS 未启用', async t => {
+  const { ctx, element } = await dashboard(t, false);
+  ctx.renderOverview({
+    driver: 'gateway',
+    capture_state: 'waiting_upstream',
+    scope: '网关透明接管',
+    active_tcp: 820,
+    max_tcp: 1024,
+    udp_stats: { active: 0 },
+    dns_stats: { enabled: false }
+  }, true);
+  assert.equal(element('metric-driver').innerHTML, '<span class="metric-num is-warn">等待上游</span>');
+  assert.equal(element('metric-driver-status').classList.contains('is-warn'), true);
+  assert.match(element('metric-driver-status').innerHTML, /已暂停/);
+  assert.equal(element('metric-scope').innerText, '接管已暂停 · 范围：网关透明接管');
+  assert.equal(element('metric-tcp-pct').classList.contains('is-warn'), true);
+  assert.equal(element('metric-tcp-pct').classList.contains('is-error'), false);
+  assert.equal(element('metric-dns-cached').innerHTML, '<span class="metric-num">未启用</span>');
+  assert.equal(element('metric-dns-pct').hidden, true);
+  assert.equal(element('metric-dns-bar').hidden, true);
+  assert.equal(element('metric-dns-sub').innerText, 'DNS 服务未启用');
+
+  // 超限封顶 100% 并触发告警色
+  ctx.renderOverview({
+    driver: 'gateway',
+    capture_state: 'active',
+    scope: '网关透明接管',
+    active_tcp: 1200,
+    max_tcp: 1024
+  }, true);
+  assert.equal(element('metric-tcp-pct').innerText, '100.0%');
+  assert.equal(element('metric-tcp-pct').classList.contains('is-error'), true);
+  assert.equal(element('metric-tcp-bar-fill').style.width, '100.0%');
+  assert.equal(element('metric-tcp-bar-fill').classList.contains('is-error'), true);
+
+  // max_tcp 为 0 时防除零且隐藏容量条；关闭态显示未启用圆点
+  ctx.renderOverview({
+    driver: '关闭',
+    capture_state: 'off',
+    scope: '未启用',
+    active_tcp: 0,
+    max_tcp: 0
+  }, true);
+  assert.match(element('metric-driver-status').innerHTML, /未启用/);
+  assert.equal(element('metric-tcp').innerHTML, '<span class="metric-num">0</span>');
+  assert.equal(element('metric-tcp-pct').hidden, true);
+  assert.equal(element('metric-tcp-bar').hidden, true);
 });
 
 test('统计页区分零值、未启用和缺失，使用实际队列预算并支持悬停气泡', async t => {
@@ -196,6 +259,8 @@ test('统计页区分零值、未启用和缺失，使用实际队列预算并�
   };
   ctx.renderStats(baseReport, true);
   const view = element('stats-data');
+  assert.match(view.innerHTML, /overview-grid overview-grid-3/);
+  assert.match(view.innerHTML, /<span class="metric-num">10<\/span><span class="metric-unit">次<\/span>/);
   assert.match(view.innerHTML, /当前队列 0 \/ 8,192 KiB/);
   assert.match(view.innerHTML, /内核丢包<\/dt><dd[^>]*>不可用/);
   assert.match(view.innerHTML, /查询失败<\/dt><dd[^>]*>未启用/);
@@ -287,6 +352,8 @@ test('性能趋势有界，重复时间去重，断档不连线，重启清空�
     ]
   });
   assert.equal(ctx.performanceSamples.length, 3);
+  assert.match(element('performance-data').innerHTML, /<span class="metric-num">12\.5<\/span><span class="metric-unit">%<\/span>/);
+  assert.match(element('performance-data').innerHTML, /<span class="metric-num">2\.0<\/span><span class="metric-unit">MiB<\/span>/);
   assert.match(element('performance-data').innerHTML, /<polyline /);
   const latest = [...element('performance-data').innerHTML.matchAll(
     /<rect class="chart-hit" x="([\d.]+)"[^>]*width="([\d.]+)"[^>]*data-index="2"/g

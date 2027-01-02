@@ -64,7 +64,7 @@ function renderStats(data, forceRender = false) {
   const udpFailTotal = udp.failures_total || 0;
 
   const dnsQueries = dns.queries || 0;
-  const dnsHitRate = Number.isFinite(dns.hit_rate) ? dns.hit_rate.toFixed(1) + '%' : '0.0%';
+  const dnsHitVal = Number.isFinite(dns.hit_rate) ? dns.hit_rate.toFixed(1) : '0.0';
   const dnsOverallLat = formatLatencyMs(dnsLat.overall_ms, dnsQueries);
 
   const ipv4Count = summary.ipv4 || 0;
@@ -76,13 +76,14 @@ function renderStats(data, forceRender = false) {
   const v6Fb = summary.ipv6_fallbacks || 0;
   const v6FbPct = v6Att > 0 ? ((v6Fb / v6Att) * 100).toFixed(1) : '0.0';
 
-  const kpiHtml = '<div class="overview-grid">' +
-    diagnosticCard('TCP 连接', tcpConn.toLocaleString() + ' 次',
-      '峰值并发 ' + (tcp.peak_active || 0) + ' · 异常 ' + tcpErrTotal.toLocaleString() + ' 次 (' + tcpErrRate + '%)') +
-    diagnosticCard('UDP 会话', udpSess.toLocaleString() + ' 个',
-      '峰值并发 ' + (udp.peak_active || 0) + ' · 丢包 ' + udpDropTotal.toLocaleString() + ' / 失败 ' + udpFailTotal.toLocaleString()) +
-    diagnosticCard('DNS 命中率', dns.enabled === false ? '未启用' : dnsHitRate,
-      dns.enabled === false ? 'DNS 服务未启用' : dnsQueries.toLocaleString() + ' 次查询 · 平均 ' + dnsOverallLat + ' · 失败 ' + (dns.failures || 0).toLocaleString()) +
+  const kpiHtml = '<div class="overview-grid overview-grid-3">' +
+    diagnosticCard('TCP 连接', tcpConn.toLocaleString(),
+      '峰值并发 ' + (tcp.peak_active || 0) + ' · 异常 ' + tcpErrTotal.toLocaleString() + ' 次 (' + tcpErrRate + '%)', '次') +
+    diagnosticCard('UDP 会话', udpSess.toLocaleString(),
+      '峰值并发 ' + (udp.peak_active || 0) + ' · 丢包 ' + udpDropTotal.toLocaleString() + ' / 失败 ' + udpFailTotal.toLocaleString(), '个') +
+    diagnosticCard('DNS 命中率', dns.enabled === false ? '未启用' : dnsHitVal,
+      dns.enabled === false ? 'DNS 服务未启用' : dnsQueries.toLocaleString() + ' 次查询 · 平均 ' + dnsOverallLat + ' · 失败 ' + (dns.failures || 0).toLocaleString(),
+      dns.enabled === false ? '' : '%') +
     '</div>';
 
   const chartsHtml = '<div class="dashboard-grid">' +

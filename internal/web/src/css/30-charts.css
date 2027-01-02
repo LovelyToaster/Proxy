@@ -405,7 +405,6 @@
 }
 
 @media (max-width: 480px) {
-  .diagnostics .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .diagnostic-panel { padding: 12px; }
   .top-header { padding-inline: 8px; gap: 6px; }
   .top-header-left, .top-header-actions { gap: 5px; }
