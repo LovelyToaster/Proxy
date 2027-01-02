@@ -23,6 +23,15 @@ func enabledFamilies(c config.Capture) []string {
 func nftRules(table string, c config.Capture, upstreams ...[]upstreamGroup) string {
 	var rules strings.Builder
 	fmt.Fprintf(&rules, "table inet %s {\n", table)
+	if capturesLocal(c) && (c.UDP || c.DNSHijack) {
+		// Prevent conntrack entries from Proxy's IP_TRANSPARENT UDP replies
+		// so FullCone / P2P return packets do not match `ct direction reply return`.
+		rules.WriteString("chain raw_output {\ntype filter hook output priority raw; policy accept;\n")
+		fmt.Fprintf(&rules, "meta mark & 0x%x != 0 meta l4proto udp fib saddr type != local notrack\n", bypassMark)
+		rules.WriteString("}\nchain raw_prerouting {\ntype filter hook prerouting priority raw; policy accept;\n")
+		rules.WriteString("iifname \"lo\" meta l4proto udp fib saddr type != local notrack\n")
+		rules.WriteString("}\n")
+	}
 	if isHostScope(c) && capturesLocal(c) {
 		rules.WriteString("chain local_upstreams {\n")
 		if len(upstreams) > 0 {

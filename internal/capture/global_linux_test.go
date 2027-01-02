@@ -176,3 +176,68 @@ func TestGatewayRulesAndSelfCapture(t *testing.T) {
 		t.Fatalf("lab gateway rules unexpected:\n%s", labRules)
 	}
 }
+
+func TestRawNotrackChainsForUDPReplyInjection(t *testing.T) {
+	wantRaw := []string{
+		"chain raw_output {",
+		"type filter hook output priority raw; policy accept;",
+		"meta mark & 0x20000000 != 0 meta l4proto udp fib saddr type != local notrack",
+		"chain raw_prerouting {",
+		"type filter hook prerouting priority raw; policy accept;",
+		`iifname "lo" meta l4proto udp fib saddr type != local notrack`,
+	}
+
+	for _, tc := range []struct {
+		name    string
+		capture config.Capture
+		want    bool
+	}{
+		{
+			name:    "local global udp",
+			capture: config.Capture{Mode: "local", Scope: "global", IPv4: true, IPv6: true, Port: 15080, UDP: true},
+			want:    true,
+		},
+		{
+			name:    "local global dns hijack only",
+			capture: config.Capture{Mode: "local", Scope: "global", IPv4: true, Port: 15080, DNSHijack: true},
+			want:    true,
+		},
+		{
+			name:    "local lab udp",
+			capture: config.Capture{Mode: "local", Scope: "lab", IPv4: true, Port: 15080, UDP: true, CIDRs: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/16")}, Ports: []uint16{443}},
+			want:    true,
+		},
+		{
+			name:    "gateway host scope udp",
+			capture: config.Capture{Mode: "gateway", Scope: "gateway", IPv4: true, IPv6: true, Port: 15080, UDP: true},
+			want:    true,
+		},
+		{
+			name:    "local tcp only omits raw notrack",
+			capture: config.Capture{Mode: "local", Scope: "global", IPv4: true, Port: 15080},
+			want:    false,
+		},
+		{
+			name:    "gateway lab udp omits raw notrack",
+			capture: config.Capture{Mode: "gateway", Scope: "lab", IPv4: true, Port: 15080, UDP: true, Interfaces: []string{"eth0"}, CIDRs: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/16")}, Ports: []uint16{443}},
+			want:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := nftRules("test", tc.capture)
+			if tc.want {
+				for _, snippet := range wantRaw {
+					if !strings.Contains(rules, snippet) {
+						t.Fatalf("missing %q:\n%s", snippet, rules)
+					}
+				}
+				return
+			}
+			for _, forbidden := range []string{"chain raw_output", "chain raw_prerouting", "notrack"} {
+				if strings.Contains(rules, forbidden) {
+					t.Fatalf("unexpected %q:\n%s", forbidden, rules)
+				}
+			}
+		})
+	}
+}
