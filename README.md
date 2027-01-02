@@ -50,7 +50,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 接管链路：
   - 本机出站（OUTPUT）：本地出站流量通过 nftables 打上 `fwmark`，策略路由（路由表 100，默认优先级 11000；若宿主机存在更高优先级的非 `local` 策略路由则自动选取其之前的可用优先级）将流量重定向至回环接口 `lo`。
-  - 预路由入站（PREROUTING）：`lo` 上的带标本机出站流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。
+  - 预路由入站（PREROUTING）：`lo` 上的带标本机出站流量通过内核 TPROXY 模块分发给本地接管端口（默认 `15080`），保留原始源地址与目的地址，并支持 TCP `splice` 零拷贝与 UDP 回复套接字复用。启用本机/网关 UDP 接管或 DNS 劫持时，同一自管 nftables 表内额外添加 `priority raw` 的 `raw_output`（匹配 Proxy `bypassMark` 的非本机源 UDP 包）与 `raw_prerouting`（匹配 `lo` 上非本机源 UDP 包）`notrack` 规则，防止 `IP_TRANSPARENT` 回注的 Full-Cone/P2P UDP 包建立反向 conntrack 条目导致后续回包命中 `ct direction reply return` 绕过 TPROXY，并随删表自动清理。
   - 网关模式（`capture.scope: gateway`，示例见 `configs/gateway.yaml`）：在保留上述本机出站接管链的同时，在 PREROUTING 链同步接管外部入口流量（`capture.interfaces` 留空则接管所有非 `lo` 网卡，显式指定时仅接管指定网卡），自动对非 53 端口的本机地址（`fib daddr type local`）与已建立回包（`ct direction reply`）放行以避免误拦截网关管理端口或直连回包。入站与出站 TCP 连接默认使用 Linux 内核 Keep-Alive 参数（`2h / 75s / 9`）与 `1h` 空闲超时，避免 Go 默认 15 秒探测唤醒局域网移动设备。使用网关模式时，需在宿主机自行开启内核 IP 转发（`net.ipv4.ip_forward=1`、`net.ipv6.conf.all.forwarding=1`）及所需的旁路 NAT。
 - 上游防回环：
   - 本机全局模式以专用非 root 用户 `proxyd` 运行，代理进程自身的 UID 流量直接跳过。
@@ -85,7 +85,7 @@ Proxy 是用于 Linux 与 Windows 的透明代理与网络转发工具，支持 
 
 - 依赖循环检测：SOCKS5/HTTP 节点域名、更新下载域名及未配置 bootstrap 的 DoH 域名均由 `dns.rules` 解析。若检测到 DNS 上游与出站代理之间存在循环依赖，加载配置时报错 `DNS dependency cycle`。
 - DNS 劫持：配置 `dns.hijack: true` 且 `dns.enabled: true` 时，接管 53 端口请求并转入内置 DNS 引擎处理。启动前会检查本机 53 端口（UDP/TCP）是否已被其他服务（如 `dnsmasq`、`systemd-resolved` 等）占用；若存在冲突将直接报错并中止启动，避免透明回包绑定 53 端口失败导致静默超时。
-- DNS 缓存机制：默认启用 `arc` 算法与 Serve-Stale（宽限期 `24h`、返回保护 TTL `5s`，后台 SingleFlight 异步刷新），并每 `1h` 持久化至 `data/dns_cache.dat`；对无状态 EDNS0 选项（Padding/Cookie 等）及 `NODATA`/`NXDOMAIN` 否定响应（默认 `negative_ttl: 60s`，同时作为无 SOA 兜底与含 SOA 时的最大 TTL 上限）正常缓存，但否定响应不启用 Serve-Stale（过期即同步重查上游）且不持久化落盘；缓存容量或 `16 MiB` 字节上限承压时，LRU 与 ARC 均通过索引最小堆优先替换已完全失效条目（按最早失效顺序释放够用即停，不延长 TTL、无定时清扫，ARC 自然失效不写入幽灵列表也不调整冷热目标 `p`），无失效项时沿用原淘汰策略；`type: system` 上游按当前系统 DNS 服务器列表签名隔离缓存，切换网络或重启后自动失效旧网络条目。
+- DNS 缓存机制：默认启用 `arc` 算法与 Serve-Stale（宽限期 `24h`、返回保护 TTL `5s`，后台 SingleFlight 异步刷新），并每 `1h` 持久化至 `data/dns_cache.dat`；对无状态 EDNS0 选项（Padding/Cookie 等）及 `NODATA`/`NXDOMAIN` 否定响应（默认 `negative_ttl: 60s`，同时作为无 SOA 兜底与含 SOA 时的最大 TTL 上限）正常缓存，但否定响应不启用 Serve-Stale（过期即同步重查上游）且不持久化落盘；上游返回有效的非截断 `NOERROR`/`NXDOMAIN` 应答但不可缓存时（如 TTL=0 记录、SOA 最小 TTL 为 0、`negative_ttl: 0` 下的无 SOA 否定响应或超 16 KiB 上限），不写入新缓存并主动驱逐同键旧/过期缓存，避免 Serve-Stale 滞留陈旧记录（上游超时、`SERVFAIL`/`REFUSED`、截断包及 `fallback` 应答仍保留过期缓存兜底）；缓存容量或 `16 MiB` 字节上限承压时，LRU 与 ARC 均通过索引最小堆优先替换已完全失效条目（按最早失效顺序释放够用即停，不延长 TTL、无定时清扫，ARC 自然失效不写入幽灵列表也不调整冷热目标 `p`），无失效项时沿用原淘汰策略；`type: system` 上游按当前系统 DNS 服务器列表签名隔离缓存，切换网络或重启后自动失效旧网络条目。
 
 ### 分流与出站
 
